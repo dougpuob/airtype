@@ -220,6 +220,8 @@ final class RemoteWhisperEngine: ASREngine {
     private var openAILanguage: String?
     private var sessionID = 0
     private var task: Task<Void, Never>?
+    /// Called on the main queue just before each retry (1...3) after a failed ASR request.
+    var onRetry: ((Int) -> Void)?
 
     private static let sampleRate = 16_000
     /// Same guard as AudioRecorder.stopAndMakeWav: under ~1 s of audio is not worth a round trip.
@@ -281,12 +283,26 @@ final class RemoteWhisperEngine: ASREngine {
         let client = client
         task = Task { [weak self] in
             var text = ""
-            do {
-                text = try await client.transcribe(wavData: wav, target: target,
-                                                   webuiLanguage: language, openAILanguage: openAILanguage)
-                text = Self.flattenSegments(text)
-            } catch {
-                Logger.shared.log("Remote ASR failed: endpoint=\(target.endpoint), error=\(error.localizedDescription)")
+            let maxRetries = 3
+            var retries = 0
+            while true {
+                do {
+                    text = try await client.transcribe(wavData: wav, target: target,
+                                                       webuiLanguage: language, openAILanguage: openAILanguage)
+                    text = Self.flattenSegments(text)
+                    break
+                } catch {
+                    Logger.shared.log("Remote ASR failed: endpoint=\(target.endpoint), error=\(error.localizedDescription)")
+                    guard let self else { return }
+                    if !self.isCurrent(session) || Task.isCancelled { return }
+                    if retries >= maxRetries { break }
+                    retries += 1
+                    Logger.shared.log("Remote ASR retry \(retries)/\(maxRetries): endpoint=\(target.endpoint)")
+                    let retryNumber = retries
+                    await MainActor.run {
+                        self.onRetry?(retryNumber)
+                    }
+                }
             }
             guard let self else { return }
             if !self.isCurrent(session) || Task.isCancelled { return }

@@ -390,11 +390,10 @@ final class AirTypeCoordinator: NSObject, ObservableObject, NSMenuDelegate {
         let config = configStore.config
         let requiresWarmup = config.microphone.mode == "on_demand"
             || !audioRecorder.isPreparedForInput()
-        let warmupDelay: TimeInterval = requiresWarmup ? 0.7 : 0
         if requiresWarmup {
             Logger.shared.log(
                 "Input #\(inputID): microphone warmup requested: "
-                + "mode=\(config.microphone.mode), delay_ms=\(Int(warmupDelay * 1000))"
+                + "mode=\(config.microphone.mode)"
             )
             DispatchQueue.global(qos: .userInitiated).async { [audioRecorder] in
                 audioRecorder.prepare(
@@ -407,17 +406,13 @@ final class AirTypeCoordinator: NSObject, ObservableObject, NSMenuDelegate {
                         return
                     }
                     Logger.shared.log("Input #\(inputID): microphone warmup ready")
-                    DispatchQueue.main.asyncAfter(deadline: .now() + warmupDelay) { [weak self] in
-                        self?.beginRecordingIfStillPreparing(inputID: inputID)
-                    }
+                    self.beginRecordingIfStillPreparing(inputID: inputID)
                 }
             }
             return
         }
 
-        DispatchQueue.main.asyncAfter(deadline: .now() + warmupDelay) { [weak self] in
-            self?.beginRecordingIfStillPreparing(inputID: inputID)
-        }
+        beginRecordingIfStillPreparing(inputID: inputID)
     }
 
     private func beginRecordingIfStillPreparing(inputID expectedInputID: Int) {
@@ -559,6 +554,15 @@ final class AirTypeCoordinator: NSObject, ObservableObject, NSMenuDelegate {
         let targetApp = targetApp
         floatingPanel?.showFinalizing()
         Logger.shared.log("\(inputLogPrefix(inputID))recording stopped; finalizing \(engine.kind.shortName) session")
+        if let remote = engine as? RemoteWhisperEngine {
+            remote.onRetry = { [weak self] attempt in
+                DispatchQueue.main.async {
+                    guard let self else { return }
+                    if let inputID, self.sessionCueGate.isClosed(inputID) { return }
+                    self.floatingPanel?.showRetry(attempt)
+                }
+            }
+        }
         engine.finish { [weak self] raw in
             DispatchQueue.main.async {
                 guard let self else { return }

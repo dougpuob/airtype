@@ -102,6 +102,13 @@ final class FloatingPanelController {
         panel.orderFrontRegardless()
     }
 
+    /// localapp: a failed remote ASR request is being retried (attempt 1...3).
+    func showRetry(_ attempt: Int) {
+        model.finalize()
+        model.elapsedText = "Retry \(attempt)"
+        panel.orderFrontRegardless()
+    }
+
     private func resizeKeepingTop(to size: NSSize) {
         guard panel.frame.size != size else { return }
         let top = panel.frame.maxY
