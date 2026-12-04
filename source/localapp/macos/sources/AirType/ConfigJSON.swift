@@ -65,13 +65,21 @@ enum ConfigJSON {
             }
         }
         struct Recording: Codable {
+            var hotkeyEnabled: Bool?
             var hotkeyPressCount: String?
             var hotkeyTrigger: String?
             var playCues: Bool?
+            var llmPolishPrompt: String?
+            var llmPolishProfile: String?
+            var voiceAudioDir: String?
             enum CodingKeys: String, CodingKey {
+                case hotkeyEnabled = "hotkey_enabled"
                 case hotkeyPressCount = "hotkey_press_count"
                 case hotkeyTrigger = "hotkey_trigger"
                 case playCues = "play_cues"
+                case llmPolishPrompt = "llm_polish_prompt"
+                case llmPolishProfile = "llm_polish_profile"
+                case voiceAudioDir = "voice_audio_dir"
             }
         }
         struct Obsidian: Codable {
@@ -120,8 +128,9 @@ enum ConfigJSON {
             var protocolName: String?
             var model: String?
             var apiKey: String?
+            var prompt: String?
             enum CodingKeys: String, CodingKey {
-                case name, endpoint, model
+                case name, endpoint, model, prompt
                 case protocolName = "protocol"
                 case apiKey = "api_key"
             }
@@ -140,6 +149,7 @@ enum ConfigJSON {
             var webToMarkdown: WebToMarkdown?
             var immich: Immich?
             var capturePost: CapturePost?
+            var watchingEnabled: Bool?
             var watches: [Watch]?
             // Preserve unknown webui keys by round-tripping via extra bag if needed later.
 
@@ -155,6 +165,7 @@ enum ConfigJSON {
                 case webToMarkdown = "web-to-markdown"
                 case immich
                 case capturePost = "capture-post"
+                case watchingEnabled = "watching_enabled"
                 case watches
             }
 
@@ -309,9 +320,13 @@ enum ConfigJSON {
                 moveLock: nil
             ),
             recording: .init(
+                hotkeyEnabled: config.recording.hotkeyEnabled,
                 hotkeyPressCount: config.recording.hotkeyPressCount,
                 hotkeyTrigger: config.recording.hotkeyTrigger,
-                playCues: config.recording.playCues
+                playCues: config.recording.playCues,
+                llmPolishPrompt: config.recording.llmPolishPrompt,
+                llmPolishProfile: config.recording.llmPolishProfile,
+                voiceAudioDir: config.recording.voiceAudioDirectory
             ),
             obsidian: .init(
                 vaultPath: config.obsidian.vaultPath,
@@ -335,7 +350,7 @@ enum ConfigJSON {
                 temperature: config.localWhisper.temperature
             ),
             remoteAsr: (config.remoteASRProfiles.isEmpty ? [config.remoteASR] : config.remoteASRProfiles).map {
-                .init(name: $0.name, endpoint: $0.endpoint, protocolName: $0.protocolName, model: $0.model, apiKey: $0.apiKey)
+                .init(name: $0.name, endpoint: $0.endpoint, protocolName: $0.protocolName, model: $0.model, apiKey: $0.apiKey, prompt: $0.prompt)
             },
             defaultRemoteAsrName: config.selectedRemoteASRName.isEmpty ? config.remoteASR.name : config.selectedRemoteASRName
         )
@@ -383,6 +398,7 @@ enum ConfigJSON {
             webToMarkdown: nil,
             immich: nil,
             capturePost: nil,
+            watchingEnabled: config.webui.watchingEnabled,
             watches: config.webui.watches.map {
                 .init(
                     id: $0.id,
@@ -421,6 +437,7 @@ enum ConfigJSON {
                 // move_lock is legacy and ignored; pill is always movable.
             }
             if let r = la.recording {
+                if let v = r.hotkeyEnabled { config.recording.hotkeyEnabled = v }
                 if let v = r.hotkeyPressCount { config.recording.hotkeyPressCount = v }
                 if let v = r.hotkeyTrigger {
                     // Keep in sync with ConfigStore.normalizeHotkeyTrigger / HotkeyKey.triggers(fromConfig:).
@@ -439,6 +456,9 @@ enum ConfigJSON {
                     }
                 }
                 if let v = r.playCues { config.recording.playCues = v }
+                if let v = r.llmPolishPrompt { config.recording.llmPolishPrompt = v }
+                if let v = r.llmPolishProfile { config.recording.llmPolishProfile = v }
+                if let v = r.voiceAudioDir { config.recording.voiceAudioDirectory = v }
             }
             if let o = la.obsidian {
                 if let v = o.vaultPath { config.obsidian.vaultPath = v }
@@ -454,7 +474,8 @@ enum ConfigJSON {
                         endpoint: $0.endpoint ?? "",
                         protocolName: $0.protocolName ?? "webui-ime",
                         model: $0.model ?? "",
-                        apiKey: $0.apiKey ?? ""
+                        apiKey: $0.apiKey ?? "",
+                        prompt: $0.prompt ?? ""
                     )
                 }
                 let selected = la.defaultRemoteAsrName ?? config.remoteASRProfiles[0].name
@@ -510,6 +531,7 @@ enum ConfigJSON {
                 config.webui.llm = config.webui.llmServers.first(where: { $0.name == selected }) ?? config.webui.llmServers[0]
                 config.webui.selectedModelName = config.webui.llm.selectedModel
             }
+            config.webui.watchingEnabled = wu.watchingEnabled ?? false
             if let watches = wu.watches {
                 config.webui.watches = watches.map {
                     WatchTargetConfig(

@@ -43,6 +43,8 @@ final class AirTypeCoordinator: NSObject, ObservableObject, NSMenuDelegate {
     private var sessionCueGate = RecordingSessionCueGate()
     private var settingsWindow: SettingsWindowController?
     private let localWhisperServer = LocalWhisperServerManager()
+    /// PCM captured at stop, keyed by input id, until that input's history row is written.
+    private var pendingVoicePCM: [Int: Data] = [:]
 
     func start() {
         do {
@@ -132,7 +134,8 @@ final class AirTypeCoordinator: NSObject, ObservableObject, NSMenuDelegate {
         RemoteWhisperSettings.configure(
             backend: configStore.config.backend,
             auth: configStore.config.webui.auth,
-            remoteASR: configStore.config.remoteASR
+            remoteASR: configStore.config.remoteASR,
+            profiles: configStore.config.remoteASRProfiles
         )
     }
 
@@ -181,6 +184,7 @@ final class AirTypeCoordinator: NSObject, ObservableObject, NSMenuDelegate {
             }
         )
         hotkeyMonitor?.start()
+        hotkeyMonitor?.setEnabled(recording.hotkeyEnabled)
     }
 
     private static func hotkeyPressMode(from value: String) -> HotkeyGestureTracker.Mode {
@@ -191,6 +195,7 @@ final class AirTypeCoordinator: NSObject, ObservableObject, NSMenuDelegate {
         let recording = configStore.config.recording
         hotkeyMonitor?.setPressCount(Self.hotkeyPressMode(from: recording.hotkeyPressCount))
         hotkeyMonitor?.setTriggers(HotkeyKey.triggers(fromConfig: recording.hotkeyTrigger))
+        hotkeyMonitor?.setEnabled(recording.hotkeyEnabled)
     }
 
     private func migrateLegacyMicrophoneSelection() {
@@ -385,11 +390,10 @@ final class AirTypeCoordinator: NSObject, ObservableObject, NSMenuDelegate {
         let config = configStore.config
         let requiresWarmup = config.microphone.mode == "on_demand"
             || !audioRecorder.isPreparedForInput()
-        let warmupDelay: TimeInterval = requiresWarmup ? 0.7 : 0
         if requiresWarmup {
             Logger.shared.log(
                 "Input #\(inputID): microphone warmup requested: "
-                + "mode=\(config.microphone.mode), delay_ms=\(Int(warmupDelay * 1000))"
+                + "mode=\(config.microphone.mode)"
             )
             DispatchQueue.global(qos: .userInitiated).async { [audioRecorder] in
                 audioRecorder.prepare(
@@ -402,17 +406,13 @@ final class AirTypeCoordinator: NSObject, ObservableObject, NSMenuDelegate {
                         return
                     }
                     Logger.shared.log("Input #\(inputID): microphone warmup ready")
-                    DispatchQueue.main.asyncAfter(deadline: .now() + warmupDelay) { [weak self] in
-                        self?.beginRecordingIfStillPreparing(inputID: inputID)
-                    }
+                    self.beginRecordingIfStillPreparing(inputID: inputID)
                 }
             }
             return
         }
 
-        DispatchQueue.main.asyncAfter(deadline: .now() + warmupDelay) { [weak self] in
-            self?.beginRecordingIfStillPreparing(inputID: inputID)
-        }
+        beginRecordingIfStillPreparing(inputID: inputID)
     }
 
     private func beginRecordingIfStillPreparing(inputID expectedInputID: Int) {
@@ -540,7 +540,12 @@ final class AirTypeCoordinator: NSObject, ObservableObject, NSMenuDelegate {
             return
         }
 
-        audioRecorder.stopStreaming()
+        let recordedPCM = audioRecorder.stopStreaming()
+        let archiveDirectory = configStore.config.recording.voiceAudioDirectory
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        if !archiveDirectory.isEmpty, let inputID, !recordedPCM.isEmpty {
+            pendingVoicePCM[inputID] = recordedPCM
+        }
         if configStore.config.microphone.mode == "on_demand" {
             audioRecorder.stop()
         }
@@ -549,11 +554,21 @@ final class AirTypeCoordinator: NSObject, ObservableObject, NSMenuDelegate {
         let targetApp = targetApp
         floatingPanel?.showFinalizing()
         Logger.shared.log("\(inputLogPrefix(inputID))recording stopped; finalizing \(engine.kind.shortName) session")
+        if let remote = engine as? RemoteWhisperEngine {
+            remote.onRetry = { [weak self] attempt in
+                DispatchQueue.main.async {
+                    guard let self else { return }
+                    if let inputID, self.sessionCueGate.isClosed(inputID) { return }
+                    self.floatingPanel?.showRetry(attempt)
+                }
+            }
+        }
         engine.finish { [weak self] raw in
             DispatchQueue.main.async {
                 guard let self else { return }
                 if let inputID, self.sessionCueGate.isClosed(inputID) {
                     Logger.shared.log("\(self.inputLogPrefix(inputID))stale ASR finish ignored after session closed")
+                    self.discardPendingVoiceAudio(inputID)
                     return
                 }
                 let asrText = TranscriptFormatter.format(raw, mode: mode)
@@ -570,12 +585,18 @@ final class AirTypeCoordinator: NSObject, ObservableObject, NSMenuDelegate {
                     return
                 }
                 // 停錄後 LLM 整理. On any failure paste the original ASR text.
-                Logger.shared.log("\(self.inputLogPrefix(inputID))LLM polish requested chars=\(asrText.count)")
-                TextPolisher.polish(asrText, llm: self.configStore.config.webui.llm) { [weak self] polished in
+                let llm = self.polishServer()
+                Logger.shared.log("\(self.inputLogPrefix(inputID))LLM polish requested chars=\(asrText.count) profile=\(llm.name) model=\(TextPolisher.resolvedModel(for: llm))")
+                TextPolisher.polish(
+                    asrText,
+                    llm: llm,
+                    systemPromptOverride: self.configStore.config.recording.llmPolishPrompt
+                ) { [weak self] polished in
                     DispatchQueue.main.async {
                         guard let self else { return }
                         if let inputID, self.sessionCueGate.isClosed(inputID) {
                             Logger.shared.log("\(self.inputLogPrefix(inputID))stale LLM polish ignored after session closed")
+                            self.discardPendingVoiceAudio(inputID)
                             return
                         }
                         let llmText = polished.map { TranscriptFormatter.format($0, mode: mode, fixEnglishCase: false) }
@@ -606,6 +627,7 @@ final class AirTypeCoordinator: NSObject, ObservableObject, NSMenuDelegate {
     ) {
         if let inputID, sessionCueGate.isClosed(inputID) {
             Logger.shared.log("\(inputLogPrefix(inputID))stale deliverFinal ignored")
+            discardPendingVoiceAudio(inputID)
             return
         }
         Logger.shared.log("\(inputLogPrefix(inputID))final transcript chars=\(finalText.count)")
@@ -615,7 +637,8 @@ final class AirTypeCoordinator: NSObject, ObservableObject, NSMenuDelegate {
                 llmText: llmUsed ? llmText : nil,
                 llmUsed: llmUsed,
                 result: result,
-                startedAt: startedAt
+                startedAt: startedAt,
+                inputID: inputID
             )
         }
         if liveTypingActive, targetIsFrontmost, AXIsProcessTrusted() {
@@ -641,6 +664,7 @@ final class AirTypeCoordinator: NSObject, ObservableObject, NSMenuDelegate {
             guard let self else { return }
             if let inputID, self.sessionCueGate.isClosed(inputID) {
                 Logger.shared.log("\(self.inputLogPrefix(inputID))stale paste result ignored")
+                self.discardPendingVoiceAudio(inputID)
                 return
             }
             self.floatingPanel?.hide()
@@ -655,25 +679,41 @@ final class AirTypeCoordinator: NSObject, ObservableObject, NSMenuDelegate {
         }
     }
 
+    /// LLM Endpoints profile selected for Voice Input ▸ LLM Polish.
+    private func polishServer() -> LLMServerConfig {
+        TextPolisher.resolvedServer(
+            named: configStore.config.recording.llmPolishProfile,
+            webui: configStore.config.webui
+        )
+    }
+
+    private func discardPendingVoiceAudio(_ inputID: Int?) {
+        guard let inputID else { return }
+        pendingVoicePCM.removeValue(forKey: inputID)
+    }
+
     private func recordVoiceHistory(
         asrText: String,
         llmText: String?,
         llmUsed: Bool,
         result: String,
-        startedAt: Date?
+        startedAt: Date?,
+        inputID: Int?
     ) {
         let kind = engine.kind
-        let llm = configStore.config.webui.llm
+        let llm = polishServer()
         let durationMs = startedAt.map { Int(Date().timeIntervalSince($0) * 1000) }
         let asrModel: String
         let asrEndpoint: String?
         if kind.isRemote {
-            asrModel = RemoteWhisperSettings.selectedEndpoint
+            let profile = RemoteWhisperSettings.selectedProfile
+            asrModel = profile.model.isEmpty ? RemoteWhisperSettings.title(for: profile) : profile.model
             asrEndpoint = RemoteWhisperSettings.selectedEndpoint
         } else {
             asrModel = kind.rawValue
             asrEndpoint = nil
         }
+        let audioPCM = inputID.flatMap { pendingVoicePCM.removeValue(forKey: $0) }
         HistoryStore.shared.recordVoiceAsync(
             asrText: asrText,
             llmText: llmText,
@@ -682,10 +722,13 @@ final class AirTypeCoordinator: NSObject, ObservableObject, NSMenuDelegate {
             asrModel: asrModel,
             asrEndpoint: asrEndpoint,
             llmEnabled: llmUsed,
-            llmModel: llmUsed ? (ProcessInfo.processInfo.environment["AIRTYPE_LLM_POLISH_MODEL"] ?? TextPolisher.defaultModel) : nil,
+            llmModel: llmUsed ? TextPolisher.resolvedModel(for: llm) : nil,
             llmEndpoint: llmUsed ? llm.endpoint : nil,
             result: result,
-            durationMs: durationMs
+            durationMs: durationMs,
+            audioPCM: audioPCM,
+            audioDirectory: configStore.config.recording.voiceAudioDirectory,
+            recordedAt: startedAt ?? Date()
         )
     }
 
@@ -788,7 +831,8 @@ final class AirTypeCoordinator: NSObject, ObservableObject, NSMenuDelegate {
         let engineMenu = NSMenu()
         let localMenu = NSMenu()
         let storedLocal = ASREngineKind.storedLocalModel
-        for kind in ASREngineKind.localCases {
+        for model in LocalASRCatalog.models {
+            let kind = model.kind
             let item = NSMenuItem(title: kind.title, action: #selector(selectEngine(_:)), keyEquivalent: "")
             item.target = self
             item.representedObject = kind.rawValue
@@ -802,22 +846,25 @@ final class AirTypeCoordinator: NSObject, ObservableObject, NSMenuDelegate {
         engineMenu.addItem(localItem)
 
         let remoteMenu = NSMenu()
-        let selectedRemote = RemoteWhisperSettings.selectedEndpoint
-        if RemoteWhisperSettings.endpoints.isEmpty {
+        let selectedProfile = RemoteWhisperSettings.selectedProfile
+        let menuProfiles = RemoteWhisperSettings.menuProfiles
+        if menuProfiles.isEmpty {
             let empty = NSMenuItem(title: "No Server Configured", action: nil, keyEquivalent: "")
             empty.isEnabled = false
             remoteMenu.addItem(empty)
         }
-        for endpoint in RemoteWhisperSettings.endpoints {
-            let item = NSMenuItem(title: endpoint, action: #selector(selectRemoteEndpoint(_:)), keyEquivalent: "")
+        for profile in menuProfiles {
+            let item = NSMenuItem(title: RemoteWhisperSettings.title(for: profile), action: #selector(selectRemoteEndpoint(_:)), keyEquivalent: "")
             item.target = self
-            item.representedObject = endpoint
-            item.state = isRemote && endpoint == selectedRemote ? .on : .off
+            item.representedObject = profile.name
+            item.state = isRemote && profile.name == selectedProfile.name ? .on : .off
+            let endpoint = RemoteWhisperSettings.normalize(profile.endpoint)
             item.isEnabled = RemoteWhisperSettings.envEndpoint == nil || endpoint == RemoteWhisperSettings.envEndpoint
-            let target = RemoteWhisperSettings.target(for: endpoint)
-            item.toolTip = target.protocolKind == .openAITranscriptions
-                ? "\(target.protocolKind.title) · \(target.model)"
-                : target.protocolKind.title
+            let target = RemoteWhisperSettings.target(for: profile)
+            var tip = profile.endpoint
+            tip += " · \(target.protocolKind.title)"
+            if !target.model.isEmpty { tip += " · \(target.model)" }
+            item.toolTip = tip
             remoteMenu.addItem(item)
         }
         remoteMenu.addItem(.separator())
@@ -826,7 +873,7 @@ final class AirTypeCoordinator: NSObject, ObservableObject, NSMenuDelegate {
         remoteMenu.addItem(configureItem)
         let testItem = NSMenuItem(title: "Test Connection", action: #selector(testRemoteConnection), keyEquivalent: "")
         testItem.target = self
-        testItem.isEnabled = !RemoteWhisperSettings.endpoints.isEmpty
+        testItem.isEnabled = !RemoteWhisperSettings.menuProfiles.isEmpty
         remoteMenu.addItem(testItem)
         let remoteItem = NSMenuItem(title: "Remote", action: nil, keyEquivalent: "")
         remoteItem.state = isRemote ? .on : .off
@@ -856,6 +903,12 @@ final class AirTypeCoordinator: NSObject, ObservableObject, NSMenuDelegate {
         microphoneItem.submenu = microphoneMenu
         menu.addItem(microphoneItem)
         menu.addItem(.separator())
+
+        let hotkeyItem = NSMenuItem(title: "Hotkey", action: #selector(toggleHotkey(_:)), keyEquivalent: "")
+        hotkeyItem.target = self
+        hotkeyItem.state = configStore.config.recording.hotkeyEnabled ? .on : .off
+        hotkeyItem.toolTip = "Turn the recording hotkey on or off"
+        menu.addItem(hotkeyItem)
 
         // Remote-only prefs (LLM Polish / Arabic Numerals / Taiwan Phrases) live in Settings only.
         if !isRemote {
@@ -1005,12 +1058,12 @@ final class AirTypeCoordinator: NSObject, ObservableObject, NSMenuDelegate {
     }
 
     @objc private func selectRemoteEndpoint(_ sender: NSMenuItem) {
-        guard let endpoint = sender.representedObject as? String else { return }
+        guard let name = sender.representedObject as? String, !name.isEmpty else { return }
         guard recordingState == .idle else {
             NSSound.beep()
             return
         }
-        RemoteWhisperSettings.select(endpoint)
+        RemoteWhisperSettings.select(profile: name)
         ASREngineKind.persistBackend(remote: true)
         switchEngine(to: .remoteWhisper, force: true)
     }
@@ -1045,6 +1098,14 @@ final class AirTypeCoordinator: NSObject, ObservableObject, NSMenuDelegate {
         rebuildMenu()
     }
 
+    @objc private func toggleHotkey(_ sender: NSMenuItem) {
+        let enabled = sender.state != .on
+        configStore.updateHotkeyEnabled(enabled)
+        settingsWindow?.adoptHotkeyEnabled(enabled)
+        applyHotkeySettingsFromConfig()
+        rebuildMenu()
+    }
+
     @objc private func toggleLiveTyping() {
         liveTypingEnabled.toggle()
         rebuildMenu()
@@ -1074,6 +1135,8 @@ final class AirTypeCoordinator: NSObject, ObservableObject, NSMenuDelegate {
         do {
             try configStore.load()
             migrateLegacyMicrophoneSelection()
+            applyHotkeySettingsFromConfig()
+            settingsWindow?.adoptHotkeyEnabled(configStore.config.recording.hotkeyEnabled)
             applyMicrophoneRuntimeSettings(reason: "reload_config")
             floatingPanel?.applyConfig()
             configureRemoteSettings()
@@ -1142,7 +1205,8 @@ final class AirTypeCoordinator: NSObject, ObservableObject, NSMenuDelegate {
         floatingPanel?.applyConfig()
 
         if previousRecording.hotkeyPressCount != newConfig.recording.hotkeyPressCount
-            || previousRecording.hotkeyTrigger != newConfig.recording.hotkeyTrigger {
+            || previousRecording.hotkeyTrigger != newConfig.recording.hotkeyTrigger
+            || previousRecording.hotkeyEnabled != newConfig.recording.hotkeyEnabled {
             applyHotkeySettingsFromConfig()
         }
         if previousMic != newConfig.microphone {
@@ -1155,9 +1219,11 @@ final class AirTypeCoordinator: NSObject, ObservableObject, NSMenuDelegate {
         }
 
         if useRemote {
-            if RemoteWhisperSettings.selectedEndpoint.isEmpty,
-               let endpoint = RemoteWhisperSettings.normalize(newConfig.remoteASR.endpoint) {
-                RemoteWhisperSettings.select(endpoint)
+            if RemoteWhisperSettings.selectedProfile.name.isEmpty {
+                let name = newConfig.selectedRemoteASRName.isEmpty ? newConfig.remoteASR.name : newConfig.selectedRemoteASRName
+                if !name.isEmpty {
+                    RemoteWhisperSettings.select(profile: name)
+                }
             }
             ASREngineKind.persistBackend(remote: true)
             let selected = RemoteWhisperSettings.selectedEndpoint

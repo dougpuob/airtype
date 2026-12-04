@@ -61,6 +61,8 @@ struct RemoteASRConfig: Equatable {
     var protocolName = "webui-ime"
     var model = ""
     var apiKey = ""
+    /// Optional prompt sent with OpenAI-compatible `/v1/audio/transcriptions` (ignored by webui-ime).
+    var prompt = ""
 }
 
 /// Field metadata exposed to the Settings window (mirrors the JSON schema sections).
@@ -98,6 +100,8 @@ struct FloatingDialogConfig {
 
 /// [localapp.recording]: hotkey gesture + optional start/end cues.
 struct RecordingConfig {
+    /// When false, the menu-bar hotkey does not start or stop voice input. Escape can still cancel a recording already in progress.
+    var hotkeyEnabled = true
     /// "single" (default) or "double" — how many exclusive Right Ctrl/Option presses start/stop.
     var hotkeyPressCount = "single"
     /// Which physical key(s) fire the gesture: right_ctrl / right_option / right_alt / right_command / auto.
@@ -105,6 +109,12 @@ struct RecordingConfig {
     var hotkeyTrigger = "auto"
     /// Quiet system sounds when capture actually starts / after capture stops.
     var playCues = true
+    /// Optional system prompt for Voice Input ▸ LLM Polish. Empty uses TextPolisher's built-in default.
+    var llmPolishPrompt = ""
+    /// `[[webui.llm-server]]` profile name used by Voice Input ▸ LLM Polish. Empty uses the default LLM profile.
+    var llmPolishProfile = ""
+    /// Folder where each voice input is saved as Opus. Empty skips saving. Set from Voice Input ▸ History.
+    var voiceAudioDirectory = ""
 }
 
 /// [localapp.obsidian]: where the local app writes captured notes as Markdown files.
@@ -142,6 +152,8 @@ struct WebUIConfig {
     var selectedModelName = ""
     /// `[webui.watches]`. Round-tripped so a Settings save does not drop monitors the Web UI stored.
     var watches: [WatchTargetConfig] = []
+    /// `[webui] watching_enabled`. Master switch for scheduled polling. Missing or false means off.
+    var watchingEnabled = false
 }
 
 struct LLMServerEntry {
@@ -284,9 +296,12 @@ final class ConfigStore: ObservableObject {
             + "floating_dialog=(x=\(config.floatingDialog.positionXRatio), y=\(config.floatingDialog.positionYRatio))"
         )
         Logger.shared.log(
-            "Config localapp.recording: hotkey_press_count=\(config.recording.hotkeyPressCount), "
+            "Config localapp.recording: hotkey_enabled=\(config.recording.hotkeyEnabled), "
+            + "hotkey_press_count=\(config.recording.hotkeyPressCount), "
             + "hotkey_trigger=\(config.recording.hotkeyTrigger), "
-            + "play_cues=\(config.recording.playCues)"
+            + "play_cues=\(config.recording.playCues), "
+            + "llm_polish_profile=\(config.recording.llmPolishProfile.isEmpty ? "(default)" : config.recording.llmPolishProfile), "
+            + "voice_audio_dir=\(config.recording.voiceAudioDirectory.isEmpty ? "(empty)" : config.recording.voiceAudioDirectory)"
         )
         Logger.shared.log(
             "Config localapp.obsidian: vault_path=\(config.obsidian.vaultPath.isEmpty ? "(empty)" : config.obsidian.vaultPath), "
@@ -348,6 +363,12 @@ final class ConfigStore: ObservableObject {
     static func apply(section: String, key: String, value: String, to config: inout AirTypeConfig) {
         guard let field = schema.first(where: { $0.name == section })?.fields.first(where: { $0.key == key }) else { return }
         field.apply(&config, value.trimmingCharacters(in: .whitespacesAndNewlines))
+    }
+
+    func updateHotkeyEnabled(_ enabled: Bool) {
+        config.recording.hotkeyEnabled = enabled
+        save()
+        Logger.shared.log("Config localapp.recording: hotkey_enabled=\(enabled)")
     }
 
     func updateChineseMode(_ mode: String) {
@@ -450,7 +471,17 @@ final class ConfigStore: ObservableObject {
         }
     }
 
+    /// Watching is edited in the Web UI. Re-read it so Save cannot write back
+    /// the copy loaded at launch and turn polling on again.
+    private func refreshServerOwnedWebUISettings() {
+        guard let data = try? Data(contentsOf: path),
+              let decoded = try? ConfigJSON.decode(data) else { return }
+        config.webui.watches = decoded.webui.watches
+        config.webui.watchingEnabled = decoded.webui.watchingEnabled
+    }
+
     private func save() {
+        refreshServerOwnedWebUISettings()
         let jsonPath = AirTypeHome.configJSON
         try? FileManager.default.createDirectory(
             at: jsonPath.deletingLastPathComponent(),
@@ -528,7 +559,11 @@ final class ConfigStore: ObservableObject {
                 stringField("localapp.remote-asr", "api_key", kind: .secret,
                             comment: "Bearer token for the openai protocol. webui-ime uses [webui.auth].",
                             apply: { $0.remoteASR.apiKey = $1 },
-                            render: { $0.remoteASR.apiKey })
+                            render: { $0.remoteASR.apiKey }),
+                stringField("localapp.remote-asr", "prompt",
+                            comment: "Optional prompt for the openai protocol (/v1/audio/transcriptions). Ignored by webui-ime.",
+                            apply: { $0.remoteASR.prompt = $1 },
+                            render: { $0.remoteASR.prompt })
             ]
         ),
         ConfigSectionSchema(
@@ -555,6 +590,10 @@ final class ConfigStore: ObservableObject {
             group: "Local App Settings",
             name: "localapp.recording",
             fields: [
+                boolField("localapp.recording", "hotkey_enabled",
+                          comment: "When false, the menu-bar Hotkey item is off and the hotkey does not start or stop voice input.",
+                          apply: { $0.recording.hotkeyEnabled = parseBool($1, defaultValue: true) },
+                          render: { $0.recording.hotkeyEnabled ? "true" : "false" }),
                 stringField("localapp.recording", "hotkey_press_count",
                             comment: #"Hotkey presses to start/stop. Options: "single", "double". Default single."#,
                             options: ["single", "double"],
@@ -568,7 +607,19 @@ final class ConfigStore: ObservableObject {
                 boolField("localapp.recording", "play_cues",
                           comment: "Play quiet system sounds when recording capture starts and after it stops.",
                           apply: { $0.recording.playCues = parseBool($1, defaultValue: true) },
-                          render: { $0.recording.playCues ? "true" : "false" })
+                          render: { $0.recording.playCues ? "true" : "false" }),
+                stringField("localapp.recording", "llm_polish_prompt",
+                            comment: "Optional system prompt for Voice Input ▸ LLM Polish. Empty uses the built-in TextPolisher default.",
+                            apply: { $0.recording.llmPolishPrompt = $1 },
+                            render: { $0.recording.llmPolishPrompt }),
+                stringField("localapp.recording", "llm_polish_profile",
+                            comment: "LLM Endpoints profile name for Voice Input ▸ LLM Polish. Empty uses the default LLM profile.",
+                            apply: { $0.recording.llmPolishProfile = $1.trimmingCharacters(in: .whitespacesAndNewlines) },
+                            render: { $0.recording.llmPolishProfile }),
+                stringField("localapp.recording", "voice_audio_dir",
+                            comment: "Folder where each voice input is saved as Opus. Empty skips saving. Edited on Voice Input ▸ History.",
+                            apply: { $0.recording.voiceAudioDirectory = $1.trimmingCharacters(in: .whitespacesAndNewlines) },
+                            render: { $0.recording.voiceAudioDirectory })
             ]
         ),
         ConfigSectionSchema(

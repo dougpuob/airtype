@@ -103,6 +103,8 @@ final class HotkeyMonitor {
     private var escapeHandlerRef: EventHandlerRef?
     private var escapeArmed = false
     private var lastEscapeEmit: TimeInterval = 0
+    /// When false, trigger keys are ignored. Escape still cancels a recording already in progress.
+    private var enabled = true
 
     init(
         pressCount: HotkeyGestureTracker.Mode,
@@ -122,6 +124,25 @@ final class HotkeyMonitor {
         tracker.resetTransientState()
         stateLock.unlock()
         Logger.shared.log("Hotkey press count mode=\(mode.rawValue)")
+    }
+
+    func setEnabled(_ enabled: Bool) {
+        stateLock.lock()
+        let changed = self.enabled != enabled
+        self.enabled = enabled
+        if !enabled {
+            tracker.resetTransientState()
+        }
+        stateLock.unlock()
+        if changed {
+            Logger.shared.log("Hotkey enabled=\(enabled)")
+        }
+    }
+
+    private func listeningEnabled() -> Bool {
+        stateLock.lock()
+        defer { stateLock.unlock() }
+        return enabled
     }
 
     func setTriggers(_ triggers: Set<HotkeyKey>) {
@@ -200,6 +221,7 @@ final class HotkeyMonitor {
             handleEscapePress(source: source)
             return
         }
+        guard listeningEnabled() else { return }
         guard event.type == .flagsChanged else { return }
         let keycode = Int64(event.keyCode)
         let flags = event.modifierFlags
@@ -283,6 +305,7 @@ final class HotkeyMonitor {
             return
         }
 
+        guard listeningEnabled() else { return }
         guard type == .flagsChanged else { return }
         let keycode = event.getIntegerValueField(.keyboardEventKeycode)
         let flags = event.flags
@@ -311,6 +334,7 @@ final class HotkeyMonitor {
     }
 
     private func handleEdge(_ key: HotkeyKey, isDown: Bool, hasExtra: Bool, source: String) {
+        guard listeningEnabled() else { return }
         let now = Date().timeIntervalSinceReferenceDate
         Logger.shared.log(
             "\(key.displayName) \(isDown ? "down" : "up") detected by \(source)"
@@ -480,8 +504,28 @@ enum HotkeyKey: String, CaseIterable, Hashable {
     case rightOption = "right_option"
     case rightCommand = "right_command"
 
-    /// Both sides: 54/55 ⌘, 58/61 ⌥/Alt, 59/62 ⌃. PC keyboards often only send the left keycode.
-    static let monitoredKeycodes: Set<Int64> = [54, 55, 58, 59, 61, 62]
+    /// Right-side only: 54 Right ⌘, 61 Right ⌥/Alt, 62 Right ⌃.
+    /// Left modifiers (55 ⌘, 58 ⌥, 59 ⌃) are ignored so they can be used for other shortcuts.
+    static let monitoredKeycodes: Set<Int64> = [54, 61, 62]
+
+    /// IOKit IOLLEvent.h device-dependent bits. Aggregate .control/.option/.command stay
+    /// set while either side is held, so press/release must follow these right-key bits.
+    private static let rightControlFlag: UInt64 = 0x0000_2000 // NX_DEVICERCTLKEYMASK
+    private static let rightOptionFlag: UInt64 = 0x0000_0040  // NX_DEVICERALTKEYMASK
+    private static let rightCommandFlag: UInt64 = 0x0000_0010 // NX_DEVICERCMDKEYMASK
+
+    private static func rightEdge(for keycode: Int64, flagRawValue: UInt64) -> (HotkeyKey, Bool)? {
+        switch keycode {
+        case 62: // Right Control
+            return (.rightControl, flagRawValue & rightControlFlag != 0)
+        case 61: // Right Option (Right Alt / AltGr)
+            return (.rightOption, flagRawValue & rightOptionFlag != 0)
+        case 54: // Right Command
+            return (.rightCommand, flagRawValue & rightCommandFlag != 0)
+        default:
+            return nil
+        }
+    }
 
     /// Map config `hotkey_trigger` to physical keys.
     /// On macOS, Right Option and Right Alt are the same key (keycode 61).
@@ -510,29 +554,11 @@ enum HotkeyKey: String, CaseIterable, Hashable {
     }
 
     static func nseventEdge(for keycode: Int64, flags: NSEvent.ModifierFlags) -> (HotkeyKey, Bool)? {
-        switch keycode {
-        case 59, 62: // Left / Right Control
-            return (.rightControl, flags.contains(.control))
-        case 58, 61: // Left / Right Option (Right Alt / AltGr)
-            return (.rightOption, flags.contains(.option))
-        case 54, 55: // Right / Left Command (PC Windows key → usually Left ⌘)
-            return (.rightCommand, flags.contains(.command))
-        default:
-            return nil
-        }
+        rightEdge(for: keycode, flagRawValue: UInt64(flags.rawValue))
     }
 
     static func quartzEdge(for keycode: Int64, flags: CGEventFlags) -> (HotkeyKey, Bool)? {
-        switch keycode {
-        case 59, 62: // Left / Right Control
-            return (.rightControl, flags.contains(.maskControl))
-        case 58, 61: // Left / Right Option (Right Alt / AltGr)
-            return (.rightOption, flags.contains(.maskAlternate))
-        case 54, 55: // Right / Left Command (PC Windows key → usually Left ⌘)
-            return (.rightCommand, flags.contains(.maskCommand))
-        default:
-            return nil
-        }
+        rightEdge(for: keycode, flagRawValue: flags.rawValue)
     }
 
     static func nseventHasExtraModifiers(_ flags: NSEvent.ModifierFlags, besides key: HotkeyKey) -> Bool {
