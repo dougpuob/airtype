@@ -1991,9 +1991,9 @@ final class SettingsWindowController: NSObject, NSWindowDelegate, NSOutlineViewD
                     // Option and Alt are the same physical key on macOS (keycode 61).
                     let triggerChoices: [(title: String, value: String)] = [
                         ("Auto", "auto"),
-                        ("Ctrl", "right_ctrl"),
-                        ("Option / Alt", "right_option"),
-                        ("Command", "right_command")
+                        ("Right Ctrl", "right_ctrl"),
+                        ("Right Option / Alt", "right_option"),
+                        ("Right Command", "right_command")
                     ]
                     for choice in triggerChoices {
                         triggerPopup.addItem(withTitle: choice.title)
