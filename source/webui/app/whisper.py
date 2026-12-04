@@ -22,7 +22,8 @@ from typing import Any, Callable, Dict, List, Optional
 
 from opencc import OpenCC
 
-from .config_schema import ensure_config_exists, read_webui_settings
+from .ai_routes import openai_api_url
+from .config_schema import ensure_config_exists, normalize_asr_openai, read_config, read_webui_settings
 from .service_log import append_service_log
 
 LANGUAGE_ALIASES = {
@@ -34,6 +35,10 @@ OPENCC_CONFIGS = {
     "zh-tw": "s2twp",
     "zh-cn": "t2s",
 }
+
+# Whole-file requests (long videos) can take a while on the OpenAI-format backend.
+OPENAI_ASR_TIMEOUT_SECONDS = 30 * 60
+
 
 def _find_config_path() -> Path:
     config_path = Path("~/.airtype/config.json").expanduser().resolve()
@@ -52,6 +57,27 @@ class WhisperCppNotConfigured(RuntimeError):
 
 def _read_backend_settings() -> Dict[str, Any]:
     return read_webui_settings(CONFIG_PATH)
+
+
+def _read_llm_servers() -> List[Dict[str, Any]]:
+    """[[webui.llm-server]] entries as stored in config.json."""
+    webui = read_config(CONFIG_PATH).get("webui", {})
+    servers = webui.get("llm-server", []) if isinstance(webui, dict) else []
+    if isinstance(servers, dict):
+        servers = [servers]
+    return [server for server in servers if isinstance(server, dict)] if isinstance(servers, list) else []
+
+
+def find_llm_server(servers: List[Dict[str, Any]], name: str) -> Optional[Dict[str, Any]]:
+    """Endpoint and api_key of the named llm-server (hyphen or underscore key spelling)."""
+    for server in servers:
+        if isinstance(server, dict) and str(server.get("name") or "").strip() == str(name or "").strip():
+            return {
+                "name": str(server.get("name") or ""),
+                "endpoint": str(server.get("endpoint") or ""),
+                "api_key": str(server.get("api_key") or server.get("api-key") or ""),
+            }
+    return None
 
 
 class WhisperCppTranscriber:
@@ -121,12 +147,18 @@ class WhisperCppTranscriber:
     ) -> Dict[str, Any]:
         total_started_at = time.monotonic()
         self._raise_if_cancelled(cancel_event)
-        self._progress(progress_callback, 5, "Preparing whisper.cpp server")
+        openai_asr = self._openai_asr_runtime()
+        self._progress(
+            progress_callback,
+            5,
+            "Preparing Qwen3-ASR request" if openai_asr else "Preparing whisper.cpp server",
+        )
 
         selected_model = model_path or self._configured_model_path() or self.default_model
         output_language = language
         whisper_language = self._whisper_language(language)
         use_local_server = not (server_endpoint or "").strip()
+        backend_name = "openai-asr" if openai_asr else "whisper-cpp"
         append_service_log(
             "webui",
             "========== TRANSCRIBE START =========="
@@ -134,19 +166,18 @@ class WhisperCppTranscriber:
         append_service_log(
             "webui",
             "TRANSCRIBE context "
-            f"source={source_path} mode={'local' if use_local_server else 'remote'} "
+            f"source={source_path} backend={backend_name} mode={'local' if use_local_server else 'remote'} "
             f"model={selected_model} language={language or ''} beam={beam_size} temperature={temperature}",
         )
         append_service_log(
             "webui",
             "transcribe start "
-            f"source={source_path} mode={'local' if use_local_server else 'remote'} "
+            f"source={source_path} backend={backend_name} mode={'local' if use_local_server else 'remote'} "
             f"model={selected_model} language={language or ''} beam={beam_size} temperature={temperature}",
         )
-        if use_local_server and not Path(selected_model).exists():
-            raise WhisperCppNotConfigured(
-                f"whisper.cpp model not found: {selected_model}. Set webui.whisper-server model_dir and model_filename in ~/.airtype/config.json."
-            )
+        if not openai_asr:
+            # With openai-asr the whisper model is only needed if we fall back; checked then.
+            self._require_whisper_model(use_local_server, selected_model)
 
         with tempfile.TemporaryDirectory(prefix="airtype-transcribe-") as work_dir:
             wav_path = os.path.join(work_dir, "input.wav")
@@ -160,46 +191,292 @@ class WhisperCppTranscriber:
                 f"audio ready mode={conversion_mode} wav_bytes={wav_bytes} elapsed_ms={convert_ms}",
             )
             self._raise_if_cancelled(cancel_event)
-            endpoint = (server_endpoint or "").strip()
-            server_ready_started_at = time.monotonic()
-            if not endpoint:
-                endpoint = self._ensure_local_server(selected_model, server_args, progress_callback)
-            server_ready_ms = self._elapsed_ms(server_ready_started_at)
-            append_service_log("webui", f"whisper-server ready endpoint={endpoint} elapsed_ms={server_ready_ms}")
-            self._progress(progress_callback, 35, "Sending audio to whisper.cpp server")
-            try:
-                result = self._transcribe_with_server(
-                    endpoint=endpoint,
+
+            whisper_kwargs = dict(
+                wav_path=wav_path,
+                selected_model=selected_model,
+                server_endpoint=server_endpoint,
+                server_args=server_args,
+                whisper_language=whisper_language,
+                output_language=output_language,
+                temperature=temperature,
+                beam_size=beam_size,
+                progress_callback=progress_callback,
+                cancel_event=cancel_event,
+                segment_callback=segment_callback,
+            )
+            if openai_asr:
+                result = self._transcribe_openai_with_fallback(
+                    openai_asr,
                     wav_path=wav_path,
                     language=whisper_language,
                     output_language=output_language,
-                    temperature=temperature,
-                    beam_size=beam_size,
                     progress_callback=progress_callback,
                     cancel_event=cancel_event,
                     segment_callback=segment_callback,
+                    whisper_kwargs=whisper_kwargs,
+                    use_local_server=use_local_server,
                 )
-            except Exception as exc:
-                append_service_log("webui", f"transcribe failed endpoint={endpoint} error={exc}")
-                raise
+            else:
+                result = self._transcribe_wav_with_whisper_cpp(**whisper_kwargs)
+            endpoint = result.get("debug", {}).get("url", "")
             self._raise_if_cancelled(cancel_event)
             self._progress(progress_callback, 92, "Reading transcript")
             timing = result.setdefault("debug", {}).setdefault("timing_ms", {})
             timing.update(
                 {
                     "convert_wav": convert_ms,
-                    "server_ready": server_ready_ms,
                     "total_backend": self._elapsed_ms(total_started_at),
                 }
             )
+            timing.setdefault("server_ready", 0)
             result["debug"]["conversion_mode"] = conversion_mode
             append_service_log(
                 "webui",
                 "transcribe complete "
+                f"backend={result['debug'].get('backend', 'whisper-cpp')} "
                 f"endpoint={endpoint} chars={len(result.get('text', ''))} "
                 f"segments={len(result.get('segments', []))} elapsed_ms={timing['total_backend']}",
             )
             return result
+
+    def _require_whisper_model(self, use_local_server: bool, selected_model: str) -> None:
+        if use_local_server and not Path(selected_model).exists():
+            raise WhisperCppNotConfigured(
+                f"whisper.cpp model not found: {selected_model}. Set webui.whisper-server model_dir and model_filename in ~/.airtype/config.json."
+            )
+
+    def _transcribe_wav_with_whisper_cpp(
+        self,
+        wav_path: str,
+        selected_model: str,
+        server_endpoint: Optional[str],
+        server_args: Optional[str],
+        whisper_language: Optional[str],
+        output_language: Optional[str],
+        temperature: float,
+        beam_size: int,
+        progress_callback: Optional[Callable[[int, str], None]],
+        cancel_event: Optional[threading.Event],
+        segment_callback: Optional[Callable[[Dict[str, Any]], None]],
+    ) -> Dict[str, Any]:
+        """Send an already converted wav to whisper.cpp (managed local server or remote endpoint)."""
+        endpoint = (server_endpoint or "").strip()
+        server_ready_started_at = time.monotonic()
+        if not endpoint:
+            self._require_whisper_model(True, selected_model)
+            endpoint = self._ensure_local_server(selected_model, server_args, progress_callback)
+        server_ready_ms = self._elapsed_ms(server_ready_started_at)
+        append_service_log("webui", f"whisper-server ready endpoint={endpoint} elapsed_ms={server_ready_ms}")
+        self._progress(progress_callback, 35, "Sending audio to whisper.cpp server")
+        try:
+            result = self._transcribe_with_server(
+                endpoint=endpoint,
+                wav_path=wav_path,
+                language=whisper_language,
+                output_language=output_language,
+                temperature=temperature,
+                beam_size=beam_size,
+                progress_callback=progress_callback,
+                cancel_event=cancel_event,
+                segment_callback=segment_callback,
+            )
+        except Exception as exc:
+            append_service_log("webui", f"transcribe failed endpoint={endpoint} error={exc}")
+            raise
+        result.setdefault("debug", {}).setdefault("timing_ms", {})["server_ready"] = server_ready_ms
+        return result
+
+    # ------------------------------------------------------------------
+    # OpenAI-format ASR backend (e.g. oMLX serving Qwen3-ASR)
+    # ------------------------------------------------------------------
+
+    def _openai_asr_runtime(self) -> Optional[Dict[str, Any]]:
+        """Settings for the openai-asr backend, or None when whisper.cpp is selected."""
+        settings = _read_backend_settings()
+        whisper_settings = settings.get("whisper", {})
+        if not isinstance(whisper_settings, dict) or whisper_settings.get("backend") != "openai-asr":
+            return None
+        asr = normalize_asr_openai(settings.get("asr_openai"))
+        server = find_llm_server(_read_llm_servers(), asr["llm_server_name"])
+        return {**asr, "server": server}
+
+    def _transcribe_openai_with_fallback(
+        self,
+        openai_asr: Dict[str, Any],
+        wav_path: str,
+        language: Optional[str],
+        output_language: Optional[str],
+        progress_callback: Optional[Callable[[int, str], None]],
+        cancel_event: Optional[threading.Event],
+        segment_callback: Optional[Callable[[Dict[str, Any]], None]],
+        whisper_kwargs: Dict[str, Any],
+        use_local_server: bool,
+    ) -> Dict[str, Any]:
+        try:
+            server = openai_asr.get("server")
+            if not server:
+                raise RuntimeError(f"llm-server '{openai_asr['llm_server_name']}' not found in config")
+            return self._transcribe_with_openai(
+                endpoint=str(server.get("endpoint") or ""),
+                api_key=str(server.get("api_key") or ""),
+                model=openai_asr["model"],
+                prompt=openai_asr["prompt"],
+                wav_path=wav_path,
+                language=language,
+                output_language=output_language,
+                progress_callback=progress_callback,
+                cancel_event=cancel_event,
+                segment_callback=segment_callback,
+            )
+        except Exception as exc:
+            if cancel_event and cancel_event.is_set():
+                raise
+            reason = " ".join(str(exc).split())[:300] or type(exc).__name__
+            if not openai_asr["fallback_to_whisper"]:
+                append_service_log(
+                    "webui",
+                    f"openai-asr failed and fallback_to_whisper is off; raising reason={reason}",
+                )
+                raise
+            append_service_log(
+                "webui",
+                f"openai-asr failed (server={openai_asr['llm_server_name']} model={openai_asr['model']}); "
+                f"falling back to whisper.cpp reason={reason}",
+            )
+            self._progress(progress_callback, 30, "Qwen3-ASR failed; falling back to whisper.cpp")
+            result = self._transcribe_wav_with_whisper_cpp(**whisper_kwargs)
+            debug = result.setdefault("debug", {})
+            if debug.get("fallback"):
+                debug["whisper_text_fallback"] = debug["fallback"]
+            debug["backend"] = "whisper-cpp"
+            debug["requested_backend"] = "openai-asr"
+            debug["fallback"] = "whisper-cpp"
+            debug["fallback_reason"] = reason
+            return result
+
+    def _openai_asr_language(self, language: Optional[str]) -> Optional[str]:
+        """OpenAI `language` (ISO-639-1); None lets the server auto-detect (mirrors the Local App)."""
+        if not language or language.lower() in {"auto", "auto-tw", "auto-cn"}:
+            return None
+        return LANGUAGE_ALIASES.get(language, language)
+
+    def _transcribe_with_openai(
+        self,
+        endpoint: str,
+        api_key: str,
+        model: str,
+        prompt: str,
+        wav_path: str,
+        language: Optional[str],
+        output_language: Optional[str],
+        progress_callback: Optional[Callable[[int, str], None]],
+        cancel_event: Optional[threading.Event],
+        segment_callback: Optional[Callable[[Dict[str, Any]], None]],
+    ) -> Dict[str, Any]:
+        """POST the wav to {endpoint}/v1/audio/transcriptions (OpenAI format); text only, no timestamps."""
+        self._raise_if_cancelled(cancel_event)
+        if not endpoint.strip():
+            raise RuntimeError("openai-asr llm-server has no endpoint")
+        total_started_at = time.monotonic()
+        url = openai_api_url(endpoint, "/audio/transcriptions")
+        fields: list[tuple[str, str]] = [("model", model), ("response_format", "json")]
+        asr_language = self._openai_asr_language(language)
+        if asr_language:
+            fields.append(("language", asr_language))
+        if prompt.strip():
+            fields.append(("prompt", prompt))
+        multipart_started_at = time.monotonic()
+        data, content_type = self._multipart_form_data(fields, "file", wav_path)
+        multipart_ms = self._elapsed_ms(multipart_started_at)
+        headers = {"Content-Type": content_type, "Accept": "application/json"}
+        if api_key.strip():
+            headers["Authorization"] = f"Bearer {api_key.strip()}"
+        request = urllib.request.Request(url, data=data, headers=headers, method="POST")
+        self._progress(progress_callback, 35, "Sending audio to Qwen3-ASR")
+        append_service_log(
+            "webui",
+            f"openai-asr request url={url} model={model} bytes={len(data)} language={asr_language or ''} "
+            f"prompt_chars={len(prompt)}",
+        )
+        self._progress(progress_callback, 45, "Transcribing with Qwen3-ASR")
+        request_started_at = time.monotonic()
+        try:
+            payload_bytes = self._run_openai_request(request, cancel_event)
+        except urllib.error.HTTPError as exc:
+            detail = exc.read().decode("utf-8", errors="replace")[:300]
+            append_service_log("webui", f"openai-asr http_error url={url} status={exc.code} detail={detail}")
+            raise RuntimeError(f"openai-asr server returned HTTP {exc.code}: {detail}") from exc
+        http_ms = self._elapsed_ms(request_started_at)
+        try:
+            payload = json.loads(payload_bytes.decode("utf-8"))
+        except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+            raise RuntimeError(f"openai-asr server returned invalid JSON: {exc}") from exc
+        append_service_log(
+            "webui",
+            f"openai-asr response url={url} bytes={len(payload_bytes)} elapsed_ms={http_ms}",
+        )
+        raw_text = payload.get("text") if isinstance(payload, dict) else None
+        if not isinstance(raw_text, str) or not raw_text.strip():
+            raise RuntimeError("openai-asr server returned empty text")
+
+        self._raise_if_cancelled(cancel_event)
+        segments = self._text_segments_without_timestamps(raw_text)
+        segments = [self._convert_segment_language(segment, output_language) for segment in segments]
+        for segment in segments:
+            if segment_callback:
+                segment_callback(segment)
+        text = "\n".join(segment["text"].strip() for segment in segments if segment["text"].strip())
+        return {
+            "text": text,
+            "language": output_language or language or "unknown",
+            "duration": self._wav_duration_seconds(wav_path),
+            "segments": segments,
+            "debug": {
+                "backend": "openai-asr",
+                "url": url,
+                "model": model,
+                "request_fields": {name: value for name, value in fields if name != "prompt"},
+                "payload_keys": sorted(payload.keys()),
+                "text_length": len(raw_text),
+                "final_segment_count": len(segments),
+                "fallback": None,
+                "timing_ms": {
+                    "multipart": multipart_ms,
+                    "openai_asr_http": http_ms,
+                    "transcribe_with_openai": self._elapsed_ms(total_started_at),
+                },
+            },
+        }
+
+    def _run_openai_request(self, request: urllib.request.Request, cancel_event: Optional[threading.Event]) -> bytes:
+        """Run the blocking HTTP call in a worker so cancel_event can interrupt the wait."""
+        outcome: Dict[str, Any] = {}
+        done = threading.Event()
+
+        def work() -> None:
+            try:
+                with urllib.request.urlopen(request, timeout=OPENAI_ASR_TIMEOUT_SECONDS) as response:
+                    outcome["body"] = response.read()
+            except BaseException as exc:  # re-raised in the caller's thread
+                outcome["error"] = exc
+            finally:
+                done.set()
+
+        threading.Thread(target=work, name="openai-asr-request", daemon=True).start()
+        while not done.wait(0.25):
+            self._raise_if_cancelled(cancel_event)
+        if "error" in outcome:
+            raise outcome["error"]
+        return outcome["body"]
+
+    def _wav_duration_seconds(self, wav_path: str) -> float:
+        try:
+            with wave.open(wav_path, "rb") as wav_file:
+                rate = wav_file.getframerate()
+                return round(wav_file.getnframes() / rate, 3) if rate else 0
+        except (OSError, EOFError, wave.Error):
+            return 0
 
     def _convert_to_wav(
         self,

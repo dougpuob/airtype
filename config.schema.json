@@ -111,7 +111,31 @@
             },
             "language": { "type": "string", "enum": ["zh-tw", "zh-cn", "en", "ja", "ko"], "default": "zh-tw" },
             "beam": { "type": "integer", "minimum": 1, "maximum": 16, "default": 5 },
-            "temperature": { "type": "number", "minimum": 0, "maximum": 2, "default": 0 }
+            "temperature": { "type": "number", "minimum": 0, "maximum": 2, "default": 0 },
+            "backend": {
+              "type": "string",
+              "enum": ["whisper-cpp", "openai-asr"],
+              "default": "whisper-cpp",
+              "description": "Speech-to-text engine. openai-asr posts to the llm-server named in asr-openai."
+            }
+          }
+        },
+        "asr-openai": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "llm-server-name": {
+              "type": "string",
+              "default": "oMLX",
+              "description": "Name of a llm-server entry; its endpoint and api_key are reused for /v1/audio/transcriptions."
+            },
+            "model": { "type": "string", "default": "Qwen3-ASR-1.7B-8bit" },
+            "prompt": { "type": "string", "default": "" },
+            "fallback_to_whisper": {
+              "type": "boolean",
+              "default": true,
+              "description": "Fall back to whisper.cpp when the OpenAI-format request fails or returns no text."
+            }
           }
         },
         "yt-dlp": {
@@ -295,6 +319,32 @@
           "type": "string",
           "default": "oMLX",
           "description": "Name of the default LLM server (matches the `name` field in [[webui.llm-server]]."
+        },
+        "watching_enabled": {
+          "type": "boolean",
+          "default": false,
+          "description": "Master switch for Watching. Scheduled polling runs only while this is true. The watch list is kept when it is false. Missing means off."
+        },
+        "watches": {
+          "type": "array",
+          "default": [],
+          "description": "Watch targets (channel, user, or page). Written by the Web UI so the list is still there after the service restarts. Seen posts stay under the data directory.",
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "properties": {
+              "id": { "type": "string" },
+              "site": { "type": "string", "default": "threads" },
+              "username": { "type": "string" },
+              "profile_url": { "type": "string" },
+              "label": { "type": "string" },
+              "interval_minutes": { "type": "integer", "minimum": 15, "default": 60 },
+              "enabled": { "type": "boolean", "default": true },
+              "initial_queue_latest": { "type": "integer", "minimum": 0, "maximum": 10, "default": 0 },
+              "created_at": { "type": "string" }
+            },
+            "required": ["id", "username"]
+          }
         }
       }
     }

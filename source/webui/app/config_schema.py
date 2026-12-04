@@ -16,6 +16,13 @@ DEFAULT_APP_SETTINGS: Dict[str, Any] = {
         "language": "zh-tw",
         "beam": 5,
         "temperature": 0,
+        "backend": "whisper-cpp",
+    },
+    "asr_openai": {
+        "llm_server_name": "oMLX",
+        "model": "Qwen3-ASR-1.7B-8bit",
+        "prompt": "",
+        "fallback_to_whisper": True,
     },
     "llm": {
         "name": "default",
@@ -71,11 +78,16 @@ THINKING_LEVELS = ("off", "low", "mid", "high")
 DEFAULT_TAGS_THINKING_LEVEL = "mid"
 # Local OpenAI-compatible servers (oMLX): thinking token cap per level.
 THINKING_LEVEL_BUDGETS = {"low": 256, "mid": 512, "high": 1024}
+# Speech-to-text engines: the managed whisper.cpp server, or an OpenAI-format
+# /v1/audio/transcriptions endpoint (an llm-server entry such as oMLX + Qwen3-ASR).
+ASR_BACKENDS = ("whisper-cpp", "openai-asr")
+DEFAULT_ASR_BACKEND = "whisper-cpp"
 DEFAULT_WEBUI_DATA_DIR = "~/.airtype/data"
 DEFAULT_CONFIG_SCHEMA_PATH = Path(__file__).resolve().parents[3] / "config.schema.json"
 
 WEBUI_SECTION_ALIASES = {
     "whisper": ("whisper-server",),
+    "asr_openai": ("asr-openai", "asr_openai"),
     "llm": ("llm-server",),
     "ytdlp": ("yt-dlp", "ytdlp"),
     "web_to_markdown": ("web-to-markdown",),
@@ -240,6 +252,46 @@ def thinking_budget_for_level(level: Any) -> Optional[int]:
     return THINKING_LEVEL_BUDGETS.get(normalize_thinking_level(level))
 
 
+def normalize_asr_backend(value: Any) -> str:
+    backend = str(value or "").strip().lower().replace("_", "-")
+    return backend if backend in ASR_BACKENDS else DEFAULT_ASR_BACKEND
+
+
+def normalize_asr_openai(raw: Any) -> Dict[str, Any]:
+    """[webui.asr-openai]; accepts hyphen or underscore spellings of each key."""
+    source = _dict_value(raw)
+    defaults = DEFAULT_APP_SETTINGS["asr_openai"]
+
+    def pick(*names: str) -> Any:
+        for name in names:
+            if name in source and source[name] is not None:
+                return source[name]
+        return None
+
+    server_name = pick("llm_server_name", "llm-server-name")
+    model = pick("model")
+    prompt = pick("prompt")
+    fallback = pick("fallback_to_whisper", "fallback-to-whisper")
+    return {
+        "llm_server_name": str(server_name if server_name is not None else defaults["llm_server_name"]).strip()
+        or defaults["llm_server_name"],
+        "model": str(model if model is not None else defaults["model"]).strip() or defaults["model"],
+        "prompt": str(prompt if prompt is not None else defaults["prompt"]),
+        "fallback_to_whisper": defaults["fallback_to_whisper"] if fallback is None else bool(fallback),
+    }
+
+
+def asr_openai_config_view(asr_openai: Dict[str, Any]) -> Dict[str, Any]:
+    """Key spelling used in config.json ([webui.asr-openai])."""
+    normalized = normalize_asr_openai(asr_openai)
+    return {
+        "llm-server-name": normalized["llm_server_name"],
+        "model": normalized["model"],
+        "prompt": normalized["prompt"],
+        "fallback_to_whisper": normalized["fallback_to_whisper"],
+    }
+
+
 def normalize_app_settings(settings: Dict[str, Any]) -> Dict[str, Any]:
     normalized = dict(settings)
 
@@ -251,6 +303,8 @@ def normalize_app_settings(settings: Dict[str, Any]) -> Dict[str, Any]:
     whisper["server_args"] = str(whisper.get("server_args") or "")
     whisper["beam"] = _int_in_range(whisper.get("beam"), 5, minimum=1, maximum=16)
     whisper["temperature"] = _float_in_range(whisper.get("temperature"), 0, minimum=0, maximum=2)
+    whisper["backend"] = normalize_asr_backend(whisper.get("backend"))
+    asr_openai = normalize_asr_openai(normalized.get("asr_openai"))
 
     llm = {**DEFAULT_APP_SETTINGS["llm"], **_dict_value(normalized.get("llm"))}
     llm["api_key"] = str(llm.get("api_key") or llm.get("api-key") or "")
@@ -342,6 +396,7 @@ def normalize_app_settings(settings: Dict[str, Any]) -> Dict[str, Any]:
 
     return {
         "whisper": whisper,
+        "asr_openai": asr_openai,
         "llm": llm,
         "ytdlp": ytdlp,
         "web_to_markdown": web_to_markdown,

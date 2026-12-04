@@ -39,8 +39,10 @@ install_webui_logging()
 
 from .config_schema import (
     DEFAULT_APP_SETTINGS,
+    asr_openai_config_view,
     ensure_config_exists,
     normalize_app_settings,
+    normalize_asr_openai,
     read_config,
     read_webui_data_dir,
     read_webui_settings,
@@ -49,7 +51,7 @@ from .config_schema import (
     thinking_budget_for_level,
     whisper_model_path_from_settings,
 )
-from .whisper import WhisperCppNotConfigured, transcriber
+from .whisper import WhisperCppNotConfigured, find_llm_server, transcriber
 from . import apple_podcast
 from . import clip_pipeline
 from . import clip_requests
@@ -62,6 +64,7 @@ from . import known_sources
 from . import linkedin_post
 from . import web_article
 from . import usage_stats
+from . import download_history
 from . import threads_watch
 from .ai_tags import AI_TAGS_SYSTEM_PROMPT, build_ai_tags_prompt, normalize_ai_tags
 from .note_id import canonical_source_id, note_guid_for_source
@@ -404,7 +407,13 @@ def startup_managed_processes() -> None:
     whisper_settings = settings.get("whisper", {})
     llm = settings.get("llm", {})
     llm_servers = settings.get("llm_servers", [])
+    download_history.configure(WEBUI_DATA_DIR)
     clip_requests.configure(WEBUI_DATA_DIR)
+    threading.Thread(
+        target=lambda: download_history.backfill_requests(os.path.join(WEBUI_DATA_DIR, "requests")),
+        name="history-backfill",
+        daemon=True,
+    ).start()
     daily_captures.configure(WEBUI_DATA_DIR)
     obsidian_exports.configure(WEBUI_DATA_DIR)
     threading.Thread(target=clip_requests.warm_cache, name="clip-requests-warm", daemon=True).start()
@@ -427,8 +436,19 @@ def startup_managed_processes() -> None:
         f"server_args={whisper_settings.get('server_args', '')} "
         f"language={whisper_settings.get('language', '')} "
         f"beam={whisper_settings.get('beam', '')} "
-        f"temperature={whisper_settings.get('temperature', '')}",
+        f"temperature={whisper_settings.get('temperature', '')} "
+        f"backend={whisper_settings.get('backend', 'whisper-cpp')}",
     )
+    if whisper_settings.get("backend") == "openai-asr":
+        asr_settings = settings.get("asr_openai", {})
+        append_service_log(
+            "webui",
+            "config webui.asr-openai: "
+            f"llm_server={asr_settings.get('llm_server_name', '')} "
+            f"model={asr_settings.get('model', '')} "
+            f"fallback_to_whisper={asr_settings.get('fallback_to_whisper', True)}; "
+            "managed local whisper-server is still started because it is the fallback",
+        )
     append_service_log(
         "webui",
         "config webui.llm-server: "
@@ -719,6 +739,9 @@ def _settings_request_to_nested(incoming: Dict[str, Any]) -> Dict[str, Any]:
     current_settings = _read_backend_config_settings()
     current_whisper = current_settings.get("whisper", {})
     current_whisper = current_whisper if isinstance(current_whisper, dict) else {}
+    asr_openai_input = incoming.get("asr_openai", {}) if isinstance(incoming.get("asr_openai"), dict) else {}
+    current_asr_openai = current_settings.get("asr_openai", {})
+    current_asr_openai = current_asr_openai if isinstance(current_asr_openai, dict) else {}
     current_ytdlp = current_settings.get("ytdlp", {})
     current_ytdlp = current_ytdlp if isinstance(current_ytdlp, dict) else {}
     current_obsidian = current_settings.get("obsidian", {})
@@ -744,7 +767,9 @@ def _settings_request_to_nested(incoming: Dict[str, Any]) -> Dict[str, Any]:
             "server_args": whisper_input.get("server_args", current_whisper.get("server_args", "")),
             "beam": current_whisper.get("beam", 5),
             "temperature": current_whisper.get("temperature", 0),
+            "backend": whisper_input.get("backend", current_whisper.get("backend", "whisper-cpp")),
         },
+        "asr_openai": {**current_asr_openai, **asr_openai_input},
         "llm": {
             "name": llm_input.get("name", "default"),
             "provider": llm_input.get("provider", "llama.cpp"),
@@ -1012,6 +1037,63 @@ async def test_whisper_server(request: AppSettingsRequest):
         "server_bin": server_bin,
         "message": f"Local whisper-server is running at {ready_endpoint}.",
     }
+
+
+@app.post("/api/asr-openai/test")
+async def test_asr_openai(request: AppSettingsRequest):
+    """Check the OpenAI-format ASR server: GET /v1/models with the llm-server's key."""
+    incoming = request.settings or {}
+    asr = normalize_asr_openai(incoming.get("asr_openai") or _read_app_settings().get("asr_openai"))
+    server = _asr_openai_server(asr["llm_server_name"], incoming)
+    if not server or not str(server.get("endpoint") or "").strip():
+        return {"ok": False, "error": f"llm-server '{asr['llm_server_name']}' has no endpoint"}
+    url = ai_routes.openai_api_url(str(server["endpoint"]), "/models")
+    try:
+        payload = await asyncio.to_thread(
+            _http_json_with_timeout, "GET", url, 10, None, str(server.get("api_key") or "") or None
+        )
+    except Exception as error:
+        return {"ok": False, "error": " ".join(str(error).split())[:300] or type(error).__name__}
+    model_ids = [
+        str(item.get("id"))
+        for item in payload.get("data", [])
+        if isinstance(item, dict) and item.get("id")
+    ]
+    listed = asr["model"] in model_ids
+    detail = (
+        f"{asr['model']} is available ({len(model_ids)} models)"
+        if listed
+        else f"reachable, but {asr['model']} is not listed ({len(model_ids)} models)"
+    )
+    return {
+        "ok": listed,
+        "reachable": True,
+        "model": asr["model"],
+        "model_listed": listed,
+        "models_count": len(model_ids),
+        "server": server.get("name", ""),
+        "detail": detail,
+        "error": "" if listed else detail,
+    }
+
+
+def _asr_openai_server(name: str, incoming: Dict[str, Any]) -> Optional[Dict[str, Any]]:
+    """Resolve the ASR llm-server: unsaved Settings edits first, then the saved config."""
+    saved = find_llm_server(_read_backend_llm_servers()[0], name)
+    routes = incoming.get("ai_routes")
+    if isinstance(routes, list):
+        local = [
+            route
+            for route in routes
+            if isinstance(route, dict)
+            and str(route.get("type") or ai_routes.LOCAL_ROUTE_TYPE) == ai_routes.LOCAL_ROUTE_TYPE
+        ]
+        edited = find_llm_server(local, name)
+        if edited:
+            if not edited.get("api_key") and saved:
+                edited["api_key"] = saved.get("api_key", "")
+            return edited
+    return saved
 
 
 @app.get("/api/configurations")
@@ -1969,6 +2051,12 @@ def list_clip_requests(request: Request):
     return Response(content=body, media_type="application/json", headers=headers)
 
 
+@app.get("/api/history")
+async def list_download_history(q: str = "", page: int = 1, page_size: int = 100):
+    """Finished downloads from SQLite. ``q`` is a space-separated keyword filter."""
+    return await asyncio.to_thread(download_history.search, q, page=page, page_size=page_size)
+
+
 @app.get("/api/clip-requests/{request_id}")
 async def get_clip_request(request_id: str):
     record = clip_requests.get(request_id)
@@ -1997,8 +2085,8 @@ def _record_duplicate_cancelled(url: str, notes: str, origin: str, existing: dic
         record["id"],
         status="duplicate_cancelled",
         progress=100,
-        message="重複-已取消",
-        error=f"UUID {guid} 已存在，這次沒有下載。",
+        message="Duplicate cancelled",
+        error=f"UUID {guid} already exists. This request was not downloaded.",
         guid=guid,
         duplicate="cancelled",
         duplicate_of=existing,
@@ -2025,9 +2113,9 @@ def _submit_clip_url(
     """Queue one URL in the Obsidian Clipper (shared by the API and Watching).
 
     A URL is normalized to its note GUID first. When that GUID is already on
-    today's list, a REST or command call is recorded as 「重複-已取消」 and does
-    not download. ``confirm_duplicate`` is the explicit "download anyway" choice;
-    that request is marked 「重複-仍執行」 and then runs.
+    today's list, a REST or command call is recorded as duplicate cancelled and
+    does not download. ``confirm_duplicate`` is the explicit "download anyway"
+    choice; that request is marked duplicate continued and then runs.
     """
     url = str(url or "").strip()
     parsed = urllib.parse.urlparse(url)
@@ -2078,7 +2166,7 @@ def _annotate_duplicate_proceeded(record: Dict[str, Any], existing: Optional[dic
         duplicate="proceeded",
         duplicate_of=existing,
         guid=str(existing.get("guid") or record.get("guid") or ""),
-        message="重複-仍執行",
+        message="Duplicate continued",
     )
     return updated or record
 
@@ -2087,7 +2175,7 @@ def _submit_watch_clip_url(url: str) -> Dict[str, Any]:
     """Queue a URL discovered by Watching.
 
     Watching is not the confirmation UI, so a UID already listed today is
-    recorded as 「重複-已取消」 and is not downloaded.
+    recorded as duplicate cancelled and is not downloaded.
     """
     return _submit_clip_url(url, origin="watching")
 
@@ -2096,7 +2184,7 @@ def _submit_watch_clip_url(url: str) -> Dict[str, Any]:
 # Watching: scheduled checks of Threads profiles
 # --------------------------------------------------------------------------- #
 
-_watch_store = threads_watch.WatchStore(WEBUI_DATA_DIR)
+_watch_store = threads_watch.WatchStore(WEBUI_DATA_DIR, CONFIG_PATH)
 _watch_check_lock = threading.Lock()
 _watch_stop = threading.Event()
 _watch_thread: Optional[threading.Thread] = None
@@ -2151,12 +2239,23 @@ def _watch_run_check(target_id: str, *, queue: bool) -> Dict[str, Any]:
         return {"target": _watch_public(checked), "result": result}
 
 
+_watch_paused_logged = False
+
+
 def _run_due_watches() -> None:
+    global _watch_paused_logged
+    watching_enabled = _watch_store.watching_enabled()
+    if not watching_enabled:
+        if not _watch_paused_logged:
+            append_service_log("webui", "watch scheduler paused because watching is disabled")
+            _watch_paused_logged = True
+        return
+    _watch_paused_logged = False
     now = datetime.now(timezone.utc).astimezone()
     for target in _watch_store.list():
         if _watch_stop.is_set():
             return
-        if threads_watch.is_due(target, now):
+        if threads_watch.should_poll(target, now, watching_enabled=True):
             try:
                 _watch_run_check(str(target["id"]), queue=True)
             except Exception as error:
@@ -2217,11 +2316,28 @@ def shutdown_watch_scheduler() -> None:
 @app.get("/api/watches")
 async def list_watches():
     targets = await asyncio.to_thread(_watch_store.list)
+    watching_enabled = await asyncio.to_thread(_watch_store.watching_enabled)
     return {
         "watches": [_watch_public(target) for target in targets],
+        "watching_enabled": watching_enabled,
         "min_interval_minutes": threads_watch.MIN_INTERVAL_MINUTES,
         "scheduler_running": bool(_watch_thread and _watch_thread.is_alive()),
     }
+
+
+class WatchingEnabledRequest(BaseModel):
+    enabled: bool
+
+
+@app.patch("/api/watching")
+async def update_watching_enabled(request: WatchingEnabledRequest):
+    """Persist the master switch. Off means the scheduler does not poll."""
+    try:
+        enabled = await asyncio.to_thread(_watch_store.set_watching_enabled, request.enabled)
+    except RuntimeError as error:
+        raise HTTPException(status_code=500, detail=str(error)) from error
+    append_service_log("webui", f"watching_enabled={str(enabled).lower()}")
+    return {"watching_enabled": enabled}
 
 
 @app.post("/api/watches/probe")
@@ -2284,6 +2400,8 @@ async def update_watch(target_id: str, request: WatchUpdateRequest):
             target["enabled"] = bool(request.enabled)
             if target["enabled"] and not was_enabled:
                 target["next_check_at"] = datetime.now(timezone.utc).astimezone().isoformat(timespec="seconds")
+            if target["enabled"] != was_enabled:
+                append_service_log("webui", f"watch @{target.get('username')} enabled={str(target['enabled']).lower()}")
         target["updated_at"] = datetime.now(timezone.utc).astimezone().isoformat(timespec="seconds")
         _watch_store.save(target)
     return {"target": _watch_public(target)}
@@ -2365,12 +2483,9 @@ async def download_obsidian_export(export_id: str, token: str = ""):
 
 @app.post("/api/obsidian-exports/{export_id}/complete")
 async def complete_obsidian_export(export_id: str, body: ObsidianExportCompleteBody, token: str = ""):
-    """Local App reports which notes were written; mark matching revisions saved.
-
-    The token is the capability credential and is never written to the service log.
-    """
+    """Local App reports which notes were written; mark them saved in AirType."""
     try:
-        result = await asyncio.to_thread(
+        return await asyncio.to_thread(
             obsidian_exports.complete,
             export_id,
             token,
@@ -2378,17 +2493,7 @@ async def complete_obsidian_export(export_id: str, body: ObsidianExportCompleteB
             failed_ids=body.failed_ids,
         )
     except KeyError as error:
-        safe_id = "".join(ch for ch in export_id if ch.isalnum() or ch in "-_")[:80] or "unknown"
-        append_service_log("webui", f"obsidian export complete rejected export_id={safe_id} reason=not_found")
         raise HTTPException(status_code=404, detail="Obsidian export not found") from error
-    rejected = result.get("rejected") or []
-    append_service_log(
-        "webui",
-        "obsidian export complete "
-        f"export_id={result.get('export_id')} ok={result.get('ok')} "
-        f"saved={result.get('saved')} failed={result.get('failed')} rejected={len(rejected)}",
-    )
-    return result
 
 
 @app.post("/api/clip-requests/{request_id}/save")
@@ -2730,6 +2835,8 @@ def _write_backend_config_settings_json(settings: Dict[str, Any]) -> None:
         webui["whisper-server"] = existing_whisper
     else:
         webui["whisper-server"] = dict(whisper)
+
+    webui["asr-openai"] = asr_openai_config_view(normalized.get("asr_openai") or {})
 
     llm_servers = settings.get("llm_servers")
     if isinstance(llm_servers, list) and llm_servers:

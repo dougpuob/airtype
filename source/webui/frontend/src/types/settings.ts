@@ -8,6 +8,13 @@ export type AppSettings = {
     server_args?: string;
     beam?: number;
     temperature?: number;
+    backend?: AsrBackend;
+  };
+  asr_openai?: {
+    llm_server_name?: string;
+    model?: string;
+    prompt?: string;
+    fallback_to_whisper?: boolean;
   };
   llm?: {
     name?: string;
@@ -61,6 +68,9 @@ export type AppSettings = {
   ai_routes?: AiRoute[];
   ai_steps?: AiSteps;
 };
+
+/** Speech-to-text engine: whisper.cpp, or an OpenAI-format server such as oMLX + Qwen3-ASR. */
+export type AsrBackend = "whisper-cpp" | "openai-asr";
 
 export type AiStep = "correct" | "polish" | "title" | "tags";
 export type AiRouteType =

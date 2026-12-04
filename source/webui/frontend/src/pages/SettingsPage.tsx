@@ -46,7 +46,7 @@ import { useEffect, useMemo, useState } from "react";
 import { useSearchParams } from "react-router-dom";
 import { apiRequest } from "../api/client";
 import { useSettingsQuery, useUpdateSettingsMutation } from "../api/settings";
-import type { AiRoute, AiRouteType, AiStep, AppSettings, ThinkingLevel } from "../types/settings";
+import type { AiRoute, AiRouteType, AiStep, AppSettings, AsrBackend, ThinkingLevel } from "../types/settings";
 import { AI_STEPS, API_ROUTE_TYPES, CLI_ROUTE_TYPES, isCloudRoute } from "../types/settings";
 import { PageScaffold, WorkspacePanel } from "./PageScaffold";
 
@@ -59,6 +59,11 @@ const languageOptions = [
 ];
 
 const providerOptions = ["llama.cpp", "ollama", "openai"];
+
+const asrBackendOptions: Array<{ value: AsrBackend; label: string }> = [
+  { value: "whisper-cpp", label: "Whisper (whisper.cpp)" },
+  { value: "openai-asr", label: "Qwen3-ASR via oMLX (OpenAI format)" }
+];
 
 type CategoryId = "general" | "capture" | "speech" | "ai-routes" | "ai-steps" | "media";
 
@@ -548,10 +553,34 @@ export function SettingsPage() {
                           </MenuItem>
                         ))}
                       </TextField>
+                      <TextField
+                        select
+                        fullWidth
+                        size="small"
+                        label="Engine"
+                        value={draft?.whisper?.backend || "whisper-cpp"}
+                        onChange={(event) => updateSection("whisper", { backend: event.target.value as AsrBackend })}
+                        helperText="Applies to every transcription (uploads, IME, URLs, post videos)."
+                      >
+                        {asrBackendOptions.map((option) => (
+                          <MenuItem key={option.value} value={option.value}>
+                            {option.label}
+                          </MenuItem>
+                        ))}
+                      </TextField>
                     </Subsection>
                   </Grid>
                   <Grid size={{ xs: 12, md: 8 }}>
-                    <Subsection title="Server">
+                    {draft?.whisper?.backend === "openai-asr" ? (
+                      <Box sx={{ mb: 2.5 }}>
+                        <AsrOpenAiSection
+                          settings={draft}
+                          routes={routes}
+                          onChange={(values) => updateSection("asr_openai", values)}
+                        />
+                      </Box>
+                    ) : null}
+                    <Subsection title={draft?.whisper?.backend === "openai-asr" ? "Server (whisper.cpp fallback)" : "Server"}>
                       <TextField
                         fullWidth
                         size="small"
@@ -1304,6 +1333,171 @@ function NumberField({
       onChange={(event) => onChange(Math.min(max, Math.max(min, Number(event.target.value) || min)))}
       inputProps={{ min, max, step: 1 }}
     />
+  );
+}
+
+function AsrOpenAiSection({
+  settings,
+  routes,
+  onChange
+}: {
+  settings: AppSettings;
+  routes: AiRoute[];
+  onChange: (values: NonNullable<AppSettings["asr_openai"]>) => void;
+}) {
+  const asr = settings.asr_openai || {};
+  const servers = routes.filter((route) => route.type === "openai-compat");
+  const serverName = asr.llm_server_name || "oMLX";
+  const server = servers.find((route) => route.name === serverName);
+  const model = asr.model || "Qwen3-ASR-1.7B-8bit";
+  const [fetchedModels, setFetchedModels] = useState<string[]>([]);
+  const [loadingModels, setLoadingModels] = useState(false);
+  const [modelError, setModelError] = useState("");
+  const [test, setTest] = useState<RouteTestState | undefined>();
+  const modelOptions = [...new Set([model, ...fetchedModels, ...(server?.models || [])].filter(Boolean))];
+
+  async function refreshModels() {
+    if (!server) return;
+    setLoadingModels(true);
+    setModelError("");
+    try {
+      const payload = await apiRequest<{ models: Array<{ name: string }> }>("/api/local-llm/models", {
+        method: "POST",
+        body: JSON.stringify({
+          provider: server.provider || "openai",
+          endpoint: server.endpoint || "",
+          api_key: server.api_key || null
+        })
+      });
+      setFetchedModels(payload.models.map((item) => item.name).filter(Boolean));
+    } catch (loadError) {
+      setModelError(loadError instanceof Error ? loadError.message : "Could not load models.");
+    } finally {
+      setLoadingModels(false);
+    }
+  }
+
+  async function runTest() {
+    setTest({ state: "testing", text: "Testing…" });
+    try {
+      const result = await apiRequest<{ ok: boolean; detail?: string; error?: string }>("/api/asr-openai/test", {
+        method: "POST",
+        body: JSON.stringify({ settings: { asr_openai: { ...asr, llm_server_name: serverName, model }, ai_routes: routes } })
+      });
+      setTest(
+        result.ok
+          ? { state: "pass", text: `Connection pass${result.detail ? ` · ${result.detail}` : ""}` }
+          : { state: "fail", text: `Connection failed: ${result.error || "unknown error"}` }
+      );
+    } catch (testError) {
+      setTest({
+        state: "fail",
+        text: `Connection failed: ${testError instanceof Error ? testError.message : "request failed"}`
+      });
+    }
+  }
+
+  return (
+    <Subsection title="Qwen3-ASR (OpenAI format)">
+      <FieldGrid>
+        <Grid size={{ xs: 12, sm: 6 }}>
+          <TextField
+            select
+            fullWidth
+            size="small"
+            label="Server"
+            value={serverName}
+            error={!server}
+            onChange={(event) => {
+              setTest(undefined);
+              setFetchedModels([]);
+              onChange({ llm_server_name: event.target.value });
+            }}
+            helperText={server ? `${server.endpoint || "no endpoint"} (endpoint and key come from AI routes)` : "Pick a local AI route."}
+          >
+            {servers.map((route) => (
+              <MenuItem key={route.name} value={route.name}>
+                {route.name}
+              </MenuItem>
+            ))}
+            {!server ? (
+              <MenuItem value={serverName} disabled>
+                {serverName} (missing)
+              </MenuItem>
+            ) : null}
+          </TextField>
+        </Grid>
+        <Grid size={{ xs: 12, sm: 6 }}>
+          <Stack direction="row" spacing={0.5} alignItems="flex-start">
+            <TextField
+              select
+              fullWidth
+              size="small"
+              label="Model"
+              value={model}
+              onChange={(event) => {
+                setTest(undefined);
+                onChange({ model: event.target.value });
+              }}
+              error={Boolean(modelError)}
+              helperText={modelError || "Qwen3-ASR-1.7B-8bit is the tested model."}
+            >
+              {modelOptions.map((name) => (
+                <MenuItem key={name} value={name}>
+                  {name}
+                </MenuItem>
+              ))}
+            </TextField>
+            <Tooltip title="Fetch models from the server">
+              <span>
+                <IconButton size="small" disabled={!server || loadingModels} onClick={() => void refreshModels()} sx={{ mt: 0.5 }}>
+                  {loadingModels ? <CircularProgress size={16} /> : <RefreshIcon fontSize="small" />}
+                </IconButton>
+              </span>
+            </Tooltip>
+          </Stack>
+        </Grid>
+        <Grid size={12}>
+          <TextField
+            fullWidth
+            size="small"
+            label="Prompt (optional)"
+            value={asr.prompt || ""}
+            onChange={(event) => onChange({ prompt: event.target.value })}
+            helperText="Vocabulary hint sent with each request."
+          />
+        </Grid>
+        <Grid size={12}>
+          <FormControlLabel
+            control={
+              <Switch
+                checked={asr.fallback_to_whisper ?? true}
+                onChange={(event) => onChange({ fallback_to_whisper: event.target.checked })}
+              />
+            }
+            label="Fall back to whisper.cpp when Qwen3-ASR fails"
+          />
+          <Typography variant="caption" color="text.secondary" component="div">
+            Qwen3-ASR returns plain text without timestamps, so transcripts have no per-line times.
+          </Typography>
+        </Grid>
+        <Grid size={12}>
+          <Stack direction="row" spacing={1} alignItems="center" flexWrap="wrap" useFlexGap>
+            <Button
+              size="small"
+              variant="outlined"
+              disabled={!server || test?.state === "testing"}
+              startIcon={test?.state === "testing" ? <CircularProgress size={14} /> : <NetworkCheckIcon />}
+              onClick={() => void runTest()}
+              sx={{ flexShrink: 0, fontSize: 12, py: 0.25 }}
+            >
+              Test connection
+            </Button>
+            <RouteTestStatus test={test} />
+          </Stack>
+        </Grid>
+      </FieldGrid>
+    </Subsection>
   );
 }
 
