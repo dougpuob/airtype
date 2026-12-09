@@ -2318,6 +2318,21 @@ def _download_post_video_direct(
     return destination
 
 
+def _release_failed_capture(request_id: str, url: str) -> None:
+    """Take a failed request's URL back off today's capture list.
+
+    Skipped when the request was a confirmed repeat: that URL was claimed by an
+    earlier capture that may have succeeded.
+    """
+    try:
+        record = clip_requests.get(request_id) or {}
+        if record.get("duplicate") == "proceeded":
+            return
+        daily_captures.release(url)
+    except Exception as error:
+        append_service_log("webui", f"could not release failed capture: {error}")
+
+
 def _run_article_clip(request_id: str, url: str) -> None:
     try:
         with _llm_job(request_id):
@@ -2325,6 +2340,7 @@ def _run_article_clip(request_id: str, url: str) -> None:
     except Exception as error:
         if not clip_requests.is_cancelled(request_id):
             append_service_log("webui", f"article clip failed: {error}")
+            _release_failed_capture(request_id, url)
             clip_requests.update(
                 request_id,
                 status="failed",
@@ -2350,6 +2366,7 @@ def _run_post_clip(request_id: str, url: str) -> None:
     except Exception as error:
         if not clip_requests.is_cancelled(request_id):
             append_service_log("webui", f"post clip failed: {error}")
+            _release_failed_capture(request_id, url)
             clip_requests.update(
                 request_id,
                 status="failed",
