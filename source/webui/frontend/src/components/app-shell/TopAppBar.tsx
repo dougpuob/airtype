@@ -110,12 +110,12 @@ export function TopAppBar({ sidebarWidth, onMenuClick }: TopAppBarProps) {
           </Tooltip>
           <Tooltip title="Local LLM server health (polled every 10s).">
             <span>
-              <ServiceChip label={compact ? "Local" : "Local LLM"} state={llm} />
+              <ServiceChip label={compact ? "Local" : "Home AI"} state={llm} />
             </span>
           </Tooltip>
           <Tooltip title="In use = at least one AI step uses a cloud route (Settings → AI steps). Not health-checked.">
             <span>
-              <ServiceChip label="Cloud" state={cloud} />
+              <ServiceChip label="Cloud AI" state={cloud} />
             </span>
           </Tooltip>
         </Stack>
