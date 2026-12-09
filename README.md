@@ -150,13 +150,13 @@ brew upgrade yt-dlp
 
 YouTube Shorts URLs often require yt-dlp version 2026.08 or later. Regular updates ensure compatibility with YouTube's changing APIs.
 
-For Threads capture's browser fallback, install the Playwright Chromium browser on the server:
+For Threads capture's browser fallback and the **Threads Login** page, install the Playwright Chromium browser on the server (on Linux also `python -m playwright install-deps chromium`):
 
 ```bash
 python -m playwright install chromium
 ```
 
-AirType can reuse exported Threads cookies from `storage-state.json` under the configured Web UI data directory, or a Netscape cookies file set in Settings.
+Open **Threads Login** in the Web UI, press Start, log in inside the server's headless browser (click a field, use Send Text, press Enter; repeat for a verification code), then Save Cookies. The session is saved as `storage-state.json` under the configured Web UI data directory (mode 600). The page shows whether it is logged in, when it was saved and when it expires. AirType uses it to resolve `threads.com/share/...` links when the anonymous request is refused (HTTP 429/403): it retries with the signed-in cookies, then opens the link in a signed-in headless browser. AirType can also reuse a Netscape cookies file set in Settings.
 
 Bilibili URL transcription automatically asks yt-dlp for audio first and applies browser-style headers, Chrome impersonation when available, smaller HTTP chunks, and resume-friendly retries. This avoids common `HTTP Error 412: Precondition Failed` failures from Bilibili metadata and CDN requests. Higher-quality Bilibili formats may still require a logged-in or premium account via cookies.
 

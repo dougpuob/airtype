@@ -13,16 +13,24 @@ import html
 import json
 import os
 import re
+import time
 import urllib.parse
 import urllib.request
 from typing import Any, Iterable
 
+from . import threads_login
 from .note_id import canonical_source_id, note_guid_for_source
 
 
 _THREADS_HOSTS = {"threads.com", "www.threads.com", "threads.net", "www.threads.net"}
 _POST_PATH = re.compile(r"^/@(?P<author>[^/?#]+)/post/(?P<code>[A-Za-z0-9_-]+)", re.IGNORECASE)
 _SHARE_PATH = re.compile(r"^/share/(?P<share_id>[A-Za-z0-9_-]+)/?", re.IGNORECASE)
+# A share link is resolved anonymously first. When that fails, wait a little and
+# retry signed in with the saved session cookies, then wait again and open the
+# link in a headless browser that uses the saved Playwright storage state.
+_SHARE_BACKOFF_SECONDS = (2.0, 5.0)
+# The link itself is gone; a signed-in retry would only repeat the answer.
+_SHARE_NO_RETRY_STATUS = {404, 410}
 
 
 @dataclass(frozen=True)
@@ -204,29 +212,108 @@ class ThreadsChainCollector:
         return self._normalize_url(url)
 
     def _resolve_share_url(self, url: str) -> str:
-        headers = self._headers(url)
+        """Follow a ``/share/...`` link to its ``/@author/post/CODE`` URL.
+
+        1. Anonymous request (Chrome TLS impersonation).
+        2. If that fails (usually HTTP 429/403), after a short pause retry with the
+           saved signed-in cookies.
+        3. If that fails too, after a longer pause open the link in headless
+           Playwright with the saved storage state and read the final URL.
+        Only a result that is a Threads post URL is accepted.
+        """
+        try:
+            return self._accept_resolved_share(url, self._share_request(url, use_cookies=False))
+        except Exception as error:
+            first_error = error
+        if _error_status(first_error) in _SHARE_NO_RETRY_STATUS:
+            raise RuntimeError(f"Could not resolve the Threads share URL: {first_error}") from first_error
+
+        notes: list[str] = []
+        if self._share_cookies_signed_in(url):
+            time.sleep(_SHARE_BACKOFF_SECONDS[0])
+            try:
+                return self._accept_resolved_share(url, self._share_request(url, use_cookies=True))
+            except Exception as error:
+                notes.append(f"signed-in request: {error}")
+        else:
+            notes.append("no signed-in Threads session saved")
+
+        if self._browser_session_signed_in():
+            time.sleep(_SHARE_BACKOFF_SECONDS[1])
+            try:
+                return self._accept_resolved_share(url, self._share_browser_url(url))
+            except Exception as error:
+                notes.append(f"signed-in browser: {error}")
+
+        detail = f" (also tried: {'; '.join(notes)})" if notes else ""
+        raise RuntimeError(f"Could not resolve the Threads share URL: {first_error}{detail}") from first_error
+
+    def _accept_resolved_share(self, url: str, resolved: str) -> str:
+        parsed = urllib.parse.urlparse(str(resolved or ""))
+        if parsed.hostname in _THREADS_HOSTS and _POST_PATH.match(parsed.path):
+            return str(resolved)
+        if resolved.rstrip("/") == url.rstrip("/"):
+            raise RuntimeError("Threads share URL did not redirect to a post URL.")
+        if "/login" in parsed.path:
+            raise RuntimeError("Threads sent the share link to its login page.")
+        raise RuntimeError("Threads share URL did not redirect to a post URL.")
+
+    def _share_request(self, url: str, *, use_cookies: bool) -> str:
+        headers = self._headers(url, use_cookies=use_cookies)
         try:
             from curl_cffi import requests as curl_requests
-
-            response = curl_requests.get(
-                url,
-                headers=headers,
-                impersonate="chrome131",
-                timeout=self.timeout_seconds,
-                allow_redirects=True,
-            )
-            response.raise_for_status()
-            resolved = str(response.url)
         except ImportError:
             request = urllib.request.Request(url, headers=headers)
             with urllib.request.urlopen(request, timeout=self.timeout_seconds) as response:
-                resolved = response.geturl()
-        except Exception as error:
-            raise RuntimeError(f"Could not resolve the Threads share URL: {error}") from error
+                return response.geturl()
+        response = curl_requests.get(
+            url,
+            headers=headers,
+            impersonate="chrome131",
+            timeout=self.timeout_seconds,
+            allow_redirects=True,
+        )
+        response.raise_for_status()
+        return str(response.url)
 
-        if resolved.rstrip("/") == url.rstrip("/"):
-            raise RuntimeError("Threads share URL did not redirect to a post URL.")
-        return resolved
+    def _share_cookies_signed_in(self, url: str) -> bool:
+        """True when the cookies we would send include a Threads ``sessionid``."""
+        try:
+            header = self.cookie_header or _cookies_header_for_url(self.cookies_path, url)
+        except RuntimeError:
+            return False
+        return any(part.strip().startswith("sessionid=") for part in header.split(";"))
+
+    def _browser_session_signed_in(self) -> bool:
+        path = os.path.expanduser(str(self.storage_state_path or "").strip())
+        return bool(path) and threads_login.session_info(path)["login_state"] == "logged_in"
+
+    def _share_browser_url(self, url: str) -> str:
+        path = os.path.expanduser(str(self.storage_state_path or "").strip())
+        from playwright.sync_api import sync_playwright
+
+        with sync_playwright() as playwright:
+            browser = playwright.chromium.launch(headless=True)
+            try:
+                context = browser.new_context(
+                    storage_state=path,
+                    user_agent=threads_login.USER_AGENT,
+                    locale="en-US",
+                )
+                page = context.new_page()
+                timeout_ms = max(self.timeout_seconds, 15) * 1000
+                response = page.goto(url, wait_until="domcontentloaded", timeout=timeout_ms)
+                try:
+                    page.wait_for_url(re.compile(r"/@[^/?#]+/post/"), timeout=10_000)
+                except Exception:
+                    pass
+                final_url = str(page.url)
+                status = int(getattr(response, "status", 0) or 0)
+                if status >= 400 and not _POST_PATH.match(urllib.parse.urlparse(final_url).path):
+                    raise RuntimeError(f"HTTP Error {status}")
+                return final_url
+            finally:
+                browser.close()
 
     def _fetch(self, url: str) -> str:
         """Fetch with Chrome TLS impersonation when curl-cffi is available."""
@@ -975,6 +1062,15 @@ def _meta_content(page: str, name: str) -> str:
         rf'<meta[^>]+content=["\']([^"\']+)["\'][^>]+(?:property|name)=["\']{escaped}["\']', page, re.IGNORECASE
     )
     return html.unescape(match.group(1)).strip() if match else ""
+
+
+def _error_status(error: BaseException) -> int | None:
+    """HTTP status carried by a curl_cffi or urllib error, if any."""
+    response = getattr(error, "response", None)
+    status = getattr(response, "status_code", None)
+    if status is None:
+        status = getattr(error, "code", None)
+    return status if isinstance(status, int) else None
 
 
 def _cookies_header_for_url(cookies_path: str, url: str) -> str:
