@@ -756,15 +756,12 @@ async def login(request: Request, credentials: AuthLoginRequest):
         raise HTTPException(status_code=401, detail="Incorrect username or password")
 
     token, max_age = _create_auth_session(auth)
-    response = JSONResponse(
-        {
-            "enabled": True,
-            "authenticated": True,
-            "username": str(auth.get("username") or ""),
-            "session_days": int(auth.get("session_days") or 14),
-        },
-        headers={"Cache-Control": "no-store"},
-    )
+    # Same shape as GET /api/auth/status (includes webauthn fields), because the
+    # frontend stores this response as its auth status. The new cookie is on the
+    # response, not this request, so mark the password session explicitly.
+    payload = _auth_status_payload(request, auth)
+    payload.update({"enabled": True, "authenticated": True, "method": "password"})
+    response = JSONResponse(payload, headers={"Cache-Control": "no-store"})
     response.set_cookie(
         key=AUTH_SESSION_COOKIE,
         value=token,

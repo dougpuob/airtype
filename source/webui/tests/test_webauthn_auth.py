@@ -223,6 +223,24 @@ class WebAuthnRouteTests(unittest.TestCase):
         self.assertEqual(self.client.get("/api/settings").status_code, 200)
         self.assertTrue(self.client.get("/api/auth/status").json()["password_login"])
 
+    def test_password_login_response_includes_webauthn_status(self) -> None:
+        self.auth.update(enabled=True, password=self.password_hash)
+        self.enable_webauthn()
+        login = self.post(self.client, "/api/auth/login", {"username": "dougpuob", "password": "pw-for-tests"})
+        self.assertEqual(login.status_code, 200, login.text)
+        body = login.json()
+        self.assertTrue(body["authenticated"])
+        self.assertEqual(body["method"], "password")
+        self.assertEqual(
+            body["webauthn"],
+            {"enabled": True, "registered": False, "origin_allowed": True},
+        )
+        self.assertIn("password_login", body)
+        self.assertIn(main.AUTH_SESSION_COOKIE, login.cookies)
+        status = self.client.get("/api/auth/status", headers={"Origin": ORIGIN}).json()
+        self.assertEqual(status["webauthn"], body["webauthn"])
+        self.assertTrue(status["authenticated"])
+
     # -- flag on
     def test_first_key_needs_setup_code(self) -> None:
         self.enable_webauthn()
