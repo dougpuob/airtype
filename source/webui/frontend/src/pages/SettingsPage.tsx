@@ -6,6 +6,7 @@ import ExpandLessIcon from "@mui/icons-material/ExpandLess";
 import GraphicEqOutlinedIcon from "@mui/icons-material/GraphicEqOutlined";
 import HubOutlinedIcon from "@mui/icons-material/HubOutlined";
 import LinkOutlinedIcon from "@mui/icons-material/LinkOutlined";
+import LoginOutlinedIcon from "@mui/icons-material/LoginOutlined";
 import NetworkCheckIcon from "@mui/icons-material/NetworkCheck";
 import ComputerOutlinedIcon from "@mui/icons-material/ComputerOutlined";
 import PhotoLibraryOutlinedIcon from "@mui/icons-material/PhotoLibraryOutlined";
@@ -45,6 +46,7 @@ import {
 import type { ReactNode } from "react";
 import { useEffect, useMemo, useState } from "react";
 import { useSearchParams } from "react-router-dom";
+import { ServiceLoginsSection } from "../components/service-logins/ServiceLoginsSection";
 import { apiRequest } from "../api/client";
 import { useSettingsQuery, useUpdateSettingsMutation } from "../api/settings";
 import type { AiRoute, AiRouteType, AiStep, AppSettings, AsrBackend, ThinkingLevel } from "../types/settings";
@@ -66,7 +68,7 @@ const asrBackendOptions: Array<{ value: AsrBackend; label: string }> = [
   { value: "openai-asr", label: "Qwen3-ASR via oMLX (OpenAI format)" }
 ];
 
-type CategoryId = "general" | "capture" | "speech" | "ai-routes" | "ai-steps" | "media";
+type CategoryId = "general" | "capture" | "speech" | "ai-routes" | "ai-steps" | "media" | "service-logins";
 
 const categories: Array<{ id: CategoryId; label: string; description: string; icon: ReactNode }> = [
   { id: "general", label: "General", description: "Sign-in and Obsidian notes", icon: <TuneOutlinedIcon /> },
@@ -74,7 +76,8 @@ const categories: Array<{ id: CategoryId; label: string; description: string; ic
   { id: "speech", label: "Speech", description: "Whisper speech-to-text", icon: <GraphicEqOutlinedIcon /> },
   { id: "ai-routes", label: "AI routes", description: "Named models you can use", icon: <HubOutlinedIcon /> },
   { id: "ai-steps", label: "AI steps", description: "Which route each step uses", icon: <RouteOutlinedIcon /> },
-  { id: "media", label: "Media", description: "Immich photo storage", icon: <PhotoLibraryOutlinedIcon /> }
+  { id: "media", label: "Media", description: "Immich photo storage", icon: <PhotoLibraryOutlinedIcon /> },
+  { id: "service-logins", label: "Service Logins", description: "Sign in to Threads and other services", icon: <LoginOutlinedIcon /> }
 ];
 
 const routeTypeLabels: Record<AiRouteType, string> = {
@@ -196,7 +199,9 @@ export function SettingsPage() {
   const compact = useMediaQuery(theme.breakpoints.down("md"));
   const [searchParams, setSearchParams] = useSearchParams();
   const tabParam = searchParams.get("tab");
-  const category: CategoryId = isCategory(tabParam) ? tabParam : "general";
+  // "#/threads-login" redirects here; accept the old ?tab=threads-login value too.
+  const normalizedTab = tabParam === "threads-login" ? "service-logins" : tabParam;
+  const category: CategoryId = isCategory(normalizedTab) ? normalizedTab : "general";
   const settingsQuery = useSettingsQuery();
   const updateSettings = useUpdateSettingsMutation();
   const [draft, setDraft] = useState<AppSettings | null>(null);
@@ -796,6 +801,8 @@ export function SettingsPage() {
                 </Typography>
               </SettingsSection>
             ) : null}
+
+            {category === "service-logins" ? <ServiceLoginsSection /> : null}
           </Grid>
         </Grid>
       </Stack>
