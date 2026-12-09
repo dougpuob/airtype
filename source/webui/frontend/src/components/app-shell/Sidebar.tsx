@@ -1,6 +1,7 @@
 import DashboardOutlinedIcon from "@mui/icons-material/DashboardOutlined";
 import GraphicEqOutlinedIcon from "@mui/icons-material/GraphicEqOutlined";
 import HistoryOutlinedIcon from "@mui/icons-material/HistoryOutlined";
+import LoginOutlinedIcon from "@mui/icons-material/LoginOutlined";
 import NotificationsActiveOutlinedIcon from "@mui/icons-material/NotificationsActiveOutlined";
 import SettingsOutlinedIcon from "@mui/icons-material/SettingsOutlined";
 import { Box, List, ListItemButton, ListItemIcon, ListItemText, Typography } from "@mui/material";
@@ -19,7 +20,8 @@ export const navItems: NavItem[] = [
   { label: "Dashboard", path: "/", icon: <DashboardOutlinedIcon /> },
   { label: "Obsidian Clipper", path: "/v-to-text", icon: <GraphicEqOutlinedIcon /> },
   { label: "Watching", path: "/watch", icon: <NotificationsActiveOutlinedIcon /> },
-  { label: "History", path: "/history", icon: <HistoryOutlinedIcon /> }
+  { label: "History", path: "/history", icon: <HistoryOutlinedIcon /> },
+  { label: "Threads Login", path: "/threads-login", icon: <LoginOutlinedIcon /> }
 ];
 
 export const settingsNavItem: NavItem = { label: "Settings", path: "/settings", icon: <SettingsOutlinedIcon /> };

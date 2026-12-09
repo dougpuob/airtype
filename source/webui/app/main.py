@@ -2,7 +2,7 @@ from fastapi import FastAPI, UploadFile, File, Form, HTTPException, Request
 from fastapi.staticfiles import StaticFiles
 from fastapi.responses import FileResponse, JSONResponse, RedirectResponse, Response, StreamingResponse
 from fastapi.middleware.cors import CORSMiddleware
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 from typing import Any, Callable, Dict, Optional
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from datetime import datetime, timezone
@@ -65,6 +65,7 @@ from . import linkedin_post
 from . import web_article
 from . import usage_stats
 from . import download_history
+from . import threads_login
 from . import threads_watch
 from .ai_tags import AI_TAGS_SYSTEM_PROMPT, build_ai_tags_prompt, normalize_ai_tags
 from .note_id import canonical_source_id, note_guid_for_source
@@ -112,6 +113,7 @@ RECORDS_DIR = os.path.join(WEBUI_DATA_DIR, "records")
 webauthn_auth.configure(WEBUI_DATA_DIR)
 THREADS_AUTH_DIR = os.path.join(WEBUI_DATA_DIR, "threads-auth")
 THREADS_STORAGE_STATE_PATH = os.path.join(THREADS_AUTH_DIR, "storage-state.json")
+threads_login_session = threads_login.ThreadsLoginSession(THREADS_AUTH_DIR, THREADS_STORAGE_STATE_PATH)
 RECORD_ID_PATTERN = re.compile(r"\d{8}-\d{6}")
 AUTH_SESSION_COOKIE = "airtype_session"
 AUTH_PASSWORD_SCHEME = "pbkdf2_sha256"
@@ -604,6 +606,7 @@ def startup_managed_processes() -> None:
 def shutdown_managed_processes() -> None:
     transcriber.shutdown()
     web_article.shutdown_jobs()
+    threads_login_session.shutdown()
     executor.shutdown(wait=False, cancel_futures=True)
 
 
@@ -630,6 +633,20 @@ class ArticleRequest(BaseModel):
 
 class PostImportRequest(BaseModel):
     url: str
+
+
+class ThreadsLoginClickRequest(BaseModel):
+    x: float = Field(ge=0, le=4000)
+    y: float = Field(ge=0, le=4000)
+
+
+class ThreadsLoginTypeRequest(BaseModel):
+    # Length is checked in ThreadsLoginSession.type_text so a rejected value is never echoed back.
+    text: str
+
+
+class ThreadsLoginKeyRequest(BaseModel):
+    key: str = Field(min_length=1, max_length=40)
 
 
 class WebArticleJobRequest(BaseModel):
@@ -2935,6 +2952,56 @@ async def create_note_media(request: NoteMediaRequest):
         download_max_mb=int(web_to_markdown.get("download_max_mb") or 20),
         create_album=bool(immich.get("create_album")),
     )
+
+
+async def _threads_login_call(action: Callable[[], Dict[str, Any]], conflict_status: int = 409) -> Dict[str, Any]:
+    """Run one login-browser action. Errors never include typed text or cookies."""
+    try:
+        return await asyncio.to_thread(action)
+    except ValueError as error:
+        raise HTTPException(status_code=400, detail=str(error)) from error
+    except RuntimeError as error:
+        raise HTTPException(status_code=conflict_status, detail=str(error)) from error
+
+
+@app.get("/api/threads-login/status")
+async def threads_login_status():
+    return await asyncio.to_thread(threads_login_session.status)
+
+
+@app.post("/api/threads-login/start")
+async def threads_login_start():
+    return await _threads_login_call(threads_login_session.start, conflict_status=422)
+
+
+@app.get("/api/threads-login/screenshot")
+async def threads_login_screenshot():
+    return await _threads_login_call(threads_login_session.screenshot)
+
+
+@app.post("/api/threads-login/click")
+async def threads_login_click(request: ThreadsLoginClickRequest):
+    return await _threads_login_call(lambda: threads_login_session.click(request.x, request.y))
+
+
+@app.post("/api/threads-login/type")
+async def threads_login_type(request: ThreadsLoginTypeRequest):
+    return await _threads_login_call(lambda: threads_login_session.type_text(request.text))
+
+
+@app.post("/api/threads-login/key")
+async def threads_login_key(request: ThreadsLoginKeyRequest):
+    return await _threads_login_call(lambda: threads_login_session.press_key(request.key.strip()))
+
+
+@app.post("/api/threads-login/save")
+async def threads_login_save():
+    return await _threads_login_call(threads_login_session.save)
+
+
+@app.post("/api/threads-login/stop")
+async def threads_login_stop():
+    return await _threads_login_call(threads_login_session.stop)
 
 
 @app.post("/api/post-weaver/threads-chain")

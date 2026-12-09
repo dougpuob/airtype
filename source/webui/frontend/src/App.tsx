@@ -8,6 +8,7 @@ import { DashboardPage } from "./pages/DashboardPage";
 import { HistoryPage } from "./pages/HistoryPage";
 import { LoginPage } from "./pages/LoginPage";
 import { SettingsPage } from "./pages/SettingsPage";
+import { ThreadsLoginPage } from "./pages/ThreadsLoginPage";
 import { VToTextPage } from "./pages/VToTextPage";
 import { WatchPage } from "./pages/WatchPage";
 
@@ -56,6 +57,7 @@ export default function App() {
         <Route path="/capture-post" element={<Navigate to="/v-to-text" replace />} />
         <Route path="/watch" element={<WatchPage />} />
         <Route path="/history" element={<HistoryPage />} />
+        <Route path="/threads-login" element={<ThreadsLoginPage />} />
         <Route path="/settings" element={<SettingsPage />} />
         <Route path="*" element={<Navigate to="/" replace />} />
       </Routes>
