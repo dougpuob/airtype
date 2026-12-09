@@ -8,3 +8,4 @@ curl_cffi>=0.10,<0.15
 trafilatura>=2.0,<3
 playwright>=1.54,<2
 opencc-python-reimplemented
+webauthn>=2.5,<3

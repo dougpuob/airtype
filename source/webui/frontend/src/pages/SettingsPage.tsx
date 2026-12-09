@@ -12,6 +12,7 @@ import PhotoLibraryOutlinedIcon from "@mui/icons-material/PhotoLibraryOutlined";
 import RefreshIcon from "@mui/icons-material/Refresh";
 import RouteOutlinedIcon from "@mui/icons-material/RouteOutlined";
 import TuneOutlinedIcon from "@mui/icons-material/TuneOutlined";
+import { PasskeySettings } from "../components/auth/PasskeySettings";
 import {
   Alert,
   Box,
@@ -408,6 +409,7 @@ export function SettingsPage() {
                       />
                     </Grid>
                   </FieldGrid>
+                  <PasskeySettings />
                 </SettingsSection>
                 <SettingsSection title="Obsidian" description="Where Save to Obsidian puts the draft.">
                   <FieldGrid>
