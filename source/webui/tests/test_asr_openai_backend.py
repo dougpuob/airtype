@@ -410,5 +410,86 @@ class AsrOpenAiTestEndpointTests(unittest.TestCase):
         self.assertTrue(down["error"])
 
 
+
+class AsrBadgeStatusTests(unittest.TestCase):
+    """GET /api/whisper-server/status shows the openai-asr (oMLX) server when that backend is selected."""
+
+    MODELS = {"data": [{"id": "Qwen3-ASR-1.7B-8bit"}, {"id": "other"}]}
+
+    def setUp(self) -> None:
+        self.stubs = []
+        webui._openai_asr_status_cache.update({"key": None, "at": 0.0, "result": None})
+
+    def tearDown(self) -> None:
+        for stub in self.stubs:
+            stub.close()
+        webui._openai_asr_status_cache.update({"key": None, "at": 0.0, "result": None})
+
+    def _stub(self, routes):
+        stub = _Stub(routes)
+        self.stubs.append(stub)
+        return stub
+
+    def _configure(self, endpoint, backend="openai-asr", model="Qwen3-ASR-1.7B-8bit"):
+        servers = [{"name": "oMLX", "provider": "openai", "endpoint": endpoint, "api_key": "test-key"}] if endpoint else []
+        settings = normalize_app_settings(
+            {"whisper": {"backend": backend}, "asr_openai": {"llm_server_name": "oMLX", "model": model}}
+        )
+        for target, name, value in (
+            (whisper_module, "_read_backend_settings", settings),
+            (whisper_module, "_read_llm_servers", servers),
+        ):
+            patch = mock.patch.object(target, name, return_value=value)
+            patch.start()
+            self.addCleanup(patch.stop)
+
+    def _status(self):
+        return asyncio.run(webui.whisper_server_status())
+
+    def test_model_listed_is_running(self) -> None:
+        stub = self._stub({("GET", "/v1/models"): (200, self.MODELS)})
+        self._configure(stub.url + "/")
+        result = self._status()
+        self.assertTrue(result["running"])
+        self.assertEqual(result["mode"], "openai-asr")
+        self.assertTrue(result["endpoint"].startswith(stub.url))
+        self.assertEqual(stub.requests[0]["headers"]["Authorization"], "Bearer test-key")
+        self.assertNotIn("test-key", json.dumps(result))
+
+    def test_model_not_listed_is_offline(self) -> None:
+        stub = self._stub({("GET", "/v1/models"): (200, {"data": [{"id": "other"}]})})
+        self._configure(stub.url + "/")
+        result = self._status()
+        self.assertFalse(result["running"])
+        self.assertEqual(result["endpoint"], "")
+
+    def test_unreachable_server_is_offline(self) -> None:
+        stub = self._stub({})
+        url = stub.url
+        stub.close()
+        self.stubs.remove(stub)
+        self._configure(url + "/")
+        result = self._status()
+        self.assertFalse(result["running"])
+        self.assertEqual(result["mode"], "openai-asr")
+
+    def test_result_is_cached_for_a_few_seconds(self) -> None:
+        stub = self._stub({("GET", "/v1/models"): (200, self.MODELS)})
+        self._configure(stub.url + "/")
+        self._status()
+        self._status()
+        self.assertEqual(len(stub.calls("/v1/models")), 1)
+        webui._openai_asr_status_cache["at"] -= webui.OPENAI_ASR_STATUS_TTL_SECONDS + 1
+        self._status()
+        self.assertEqual(len(stub.calls("/v1/models")), 2)
+
+    def test_whisper_backend_keeps_managed_server_status(self) -> None:
+        self._configure("", backend="whisper-cpp")
+        with mock.patch.object(webui.transcriber, "status", return_value={"running": False, "endpoint": ""}) as status:
+            result = self._status()
+        status.assert_called_once()
+        self.assertEqual(result, {"ok": True, "running": False, "endpoint": ""})
+
+
 if __name__ == "__main__":
     unittest.main()

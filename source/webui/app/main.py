@@ -1144,8 +1144,73 @@ def _settings_for_whisper_action(incoming: Dict[str, Any]) -> Dict[str, Any]:
     return requested
 
 
+OPENAI_ASR_STATUS_TTL_SECONDS = 8.0
+OPENAI_ASR_STATUS_TIMEOUT_SECONDS = 3.0
+_openai_asr_status_cache: Dict[str, Any] = {"key": None, "at": 0.0, "result": None}
+_openai_asr_status_lock = threading.Lock()
+
+
+def _openai_asr_status() -> Optional[Dict[str, Any]]:
+    """Top-bar ASR badge when the openai-asr backend (e.g. oMLX) is selected.
+
+    Returns None when whisper.cpp is selected (caller falls back to the managed
+    whisper-server state). Otherwise probes GET /v1/models with the llm-server's
+    key, like /api/asr-openai/test, and reports running=True when the configured
+    ASR model is listed. The probe result is cached for a few seconds because
+    the badge polls every 10s.
+    """
+    runtime = transcriber._openai_asr_runtime()
+    if not runtime:
+        return None
+    server = runtime.get("server") or {}
+    endpoint = str(server.get("endpoint") or "").strip()
+    api_key = str(server.get("api_key") or "")
+    model = str(runtime.get("model") or "")
+    base = {
+        "ok": True,
+        "mode": "openai-asr",
+        "model": model,
+        "server": str(server.get("name") or runtime.get("llm_server_name") or ""),
+        "server_args": "",
+        "pid": None,
+    }
+    if not endpoint:
+        return {**base, "running": False, "endpoint": "", "detail": "ASR llm-server has no endpoint"}
+
+    cache_key = (endpoint, model, hashlib.sha256(api_key.encode("utf-8")).hexdigest())
+    now = time.monotonic()
+    with _openai_asr_status_lock:
+        cached = _openai_asr_status_cache
+        if cached["key"] == cache_key and now - cached["at"] < OPENAI_ASR_STATUS_TTL_SECONDS:
+            return dict(cached["result"])
+
+    listed = False
+    detail = ""
+    try:
+        payload = _http_json_with_timeout(
+            "GET", ai_routes.openai_api_url(endpoint, "/models"), OPENAI_ASR_STATUS_TIMEOUT_SECONDS, None, api_key or None
+        )
+        model_ids = [
+            str(item.get("id"))
+            for item in (payload.get("data", []) if isinstance(payload, dict) else [])
+            if isinstance(item, dict) and item.get("id")
+        ]
+        listed = bool(model) and model in model_ids
+        detail = f"{model} is available" if listed else f"reachable, but {model} is not listed"
+    except Exception as error:
+        detail = " ".join(str(error).split())[:200] or type(error).__name__
+
+    result = {**base, "running": listed, "endpoint": endpoint if listed else "", "detail": detail}
+    with _openai_asr_status_lock:
+        _openai_asr_status_cache.update({"key": cache_key, "at": time.monotonic(), "result": dict(result)})
+    return result
+
+
 @app.get("/api/whisper-server/status")
 async def whisper_server_status():
+    openai_status = await asyncio.to_thread(_openai_asr_status)
+    if openai_status is not None:
+        return openai_status
     return {"ok": True, **transcriber.status()}
 
 
