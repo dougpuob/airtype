@@ -756,7 +756,8 @@ private final class LabResultCard: NSObject {
     let view: NSView
     private let subtitleLabel = NSTextField(labelWithString: "")
     private let metaLabel = NSTextField(labelWithString: "")
-    private let textView = NSTextView()
+    /// Wrapping, selectable label: its intrinsic height grows with the wrapped text, so the row shows the full transcript.
+    private let textLabel = LabWrappingLabel(wrappingLabelWithString: "")
     private let copyButton = NSButton()
     private var text = ""
 
@@ -783,17 +784,19 @@ private final class LabResultCard: NSObject {
         metaLabel.font = .monospacedDigitSystemFont(ofSize: 11, weight: .regular)
         metaLabel.textColor = .secondaryLabelColor
 
-        textView.isEditable = false
-        textView.isSelectable = true
-        textView.isRichText = false
-        textView.font = .systemFont(ofSize: 13)
-        textView.drawsBackground = false
-        textView.textContainerInset = NSSize(width: 0, height: 0)
-        textView.textContainer?.lineFragmentPadding = 0
-        textView.textContainer?.widthTracksTextView = true
-        textView.isVerticallyResizable = true
-        textView.isHorizontallyResizable = false
-        textView.translatesAutoresizingMaskIntoConstraints = false
+        textLabel.isEditable = false
+        textLabel.isSelectable = true
+        textLabel.font = .systemFont(ofSize: 13)
+        textLabel.drawsBackground = false
+        textLabel.isBordered = false
+        textLabel.maximumNumberOfLines = 0
+        textLabel.lineBreakMode = .byWordWrapping
+        textLabel.cell?.wraps = true
+        textLabel.cell?.isScrollable = false
+        textLabel.alignment = .left
+        textLabel.translatesAutoresizingMaskIntoConstraints = false
+        textLabel.setContentCompressionResistancePriority(.required, for: .vertical)
+        textLabel.setContentHuggingPriority(.required, for: .vertical)
 
         copyButton.title = "Copy"
         copyButton.bezelStyle = .rounded
@@ -808,7 +811,7 @@ private final class LabResultCard: NSObject {
         headerRow.orientation = .horizontal
         headerRow.alignment = .centerY
         headerRow.spacing = 8
-        let stack = NSStackView(views: [headerRow, textView])
+        let stack = NSStackView(views: [headerRow, textLabel])
         stack.orientation = .vertical
         stack.alignment = .leading
         stack.spacing = 6
@@ -824,8 +827,8 @@ private final class LabResultCard: NSObject {
         }
         NSLayoutConstraint.activate([
             headerRow.widthAnchor.constraint(equalTo: stack.widthAnchor),
-            textView.widthAnchor.constraint(equalTo: stack.widthAnchor),
-            textView.heightAnchor.constraint(greaterThanOrEqualToConstant: 18)
+            textLabel.widthAnchor.constraint(equalTo: stack.widthAnchor),
+            textLabel.heightAnchor.constraint(greaterThanOrEqualToConstant: 18)
         ])
     }
 
@@ -836,23 +839,23 @@ private final class LabResultCard: NSObject {
     func setRunning(_ message: String) {
         text = ""
         metaLabel.stringValue = message
-        textView.string = ""
+        textLabel.stringValue = ""
         copyButton.isEnabled = false
     }
 
     func setResult(_ value: String, meta: String) {
         text = value
         metaLabel.stringValue = meta
-        textView.textColor = .labelColor
-        textView.string = value
+        textLabel.textColor = .labelColor
+        textLabel.stringValue = value
         copyButton.isEnabled = true
     }
 
     func setError(_ message: String, meta: String) {
         text = ""
         metaLabel.stringValue = meta.isEmpty ? "失敗" : meta + " · 失敗"
-        textView.string = message
-        textView.textColor = .systemRed
+        textLabel.stringValue = message
+        textLabel.textColor = .systemRed
         copyButton.isEnabled = false
     }
 
@@ -860,6 +863,18 @@ private final class LabResultCard: NSObject {
         guard !text.isEmpty else { return }
         NSPasteboard.general.clearContents()
         NSPasteboard.general.setString(text, forType: .string)
+    }
+}
+
+/// Multi-line label whose wrapping width follows its laid-out width, so it reports the height of all wrapped lines
+/// (and re-wraps when the window is resized).
+private final class LabWrappingLabel: NSTextField {
+    override func layout() {
+        super.layout()
+        if abs(preferredMaxLayoutWidth - bounds.width) > 0.5 {
+            preferredMaxLayoutWidth = bounds.width
+            invalidateIntrinsicContentSize()
+        }
     }
 }
 
