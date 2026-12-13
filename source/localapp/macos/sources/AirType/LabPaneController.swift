@@ -1,3 +1,4 @@
+import AVFoundation
 import AppKit
 import Foundation
 
@@ -44,6 +45,10 @@ final class LabPaneController: NSObject, NSTextViewDelegate {
     private let modelsStack = NSStackView()
     private let recordButton = NSButton()
     private let rerunButton = NSButton()
+    private let recordingPopup = NSPopUpButton()
+    private let playButton = NSButton()
+    private var savedRecordings: [LabRecordingStore.Recording] = []
+    private var player: AVAudioPlayer?
     private let durationLabel = NSTextField(labelWithString: "0.0 s")
     private let statusLabel = NSTextField(wrappingLabelWithString: "")
     private let mergeCheckbox = NSButton(checkboxWithTitle: "辨識完成後交給 LLM 合併", target: nil, action: nil)
@@ -85,7 +90,13 @@ final class LabPaneController: NSObject, NSTextViewDelegate {
         recordButton.bezelStyle = .rounded
         recordButton.target = self
         recordButton.action = #selector(toggleRecord)
-        rerunButton.title = "用上一段錄音重跑"
+        rerunButton.title = "用選定的錄音重跑"
+        recordingPopup.target = self
+        recordingPopup.action = #selector(recordingSelectionChanged)
+        playButton.title = "▶ 播放"
+        playButton.bezelStyle = .rounded
+        playButton.target = self
+        playButton.action = #selector(togglePlay)
         rerunButton.bezelStyle = .rounded
         rerunButton.target = self
         rerunButton.action = #selector(rerun)
@@ -130,7 +141,9 @@ final class LabPaneController: NSObject, NSTextViewDelegate {
             sectionHeader("MODELS（勾選要比較的 ASR）"),
             modelsStack,
             sectionHeader("RECORD"),
-            hstack([recordButton, durationLabel, rerunButton]),
+            hstack([recordButton, durationLabel]),
+            sectionHeader("SAVED RECORDINGS（最近 3 段，重開 App 仍保留）"),
+            hstack([recordingPopup, playButton, rerunButton]),
             statusLabel,
             sectionHeader("LLM 合併"),
             hstack([mergeCheckbox, NSTextField(labelWithString: "LLM Profile"), mergeProfilePopup]),
@@ -149,6 +162,7 @@ final class LabPaneController: NSObject, NSTextViewDelegate {
         let previous = Dictionary(uniqueKeysWithValues: checkboxes.map { ($0.key, $0.value.state == .on) })
         let stored = UserDefaults.standard.stringArray(forKey: Defaults.selectedModels)
         candidates = Self.candidates(from: config)
+        reloadSavedRecordings(select: recordingPopup.selectedItem?.representedObject as? String)
         checkboxes.removeAll()
         modelsStack.arrangedSubviews.forEach { $0.removeFromSuperview() }
         for (index, candidate) in candidates.enumerated() {
@@ -201,6 +215,7 @@ final class LabPaneController: NSObject, NSTextViewDelegate {
             recorder.stop()
             micActive = false
         }
+        stopPlayback()
         if !running {
             engines.removeAll()
         }
@@ -272,8 +287,70 @@ final class LabPaneController: NSObject, NSTextViewDelegate {
     }
 
     @objc private func rerun() {
-        guard !lastPCM.isEmpty, recordStartedAt == nil else { return }
-        run(pcm: lastPCM)
+        guard let recording = selectedRecording, !running, recordStartedAt == nil else { return }
+        run(pcm: recording.pcm)
+    }
+
+    @objc private func recordingSelectionChanged() {
+        stopPlayback()
+        updateSavedButtons()
+    }
+
+    @objc private func togglePlay() {
+        if let player, player.isPlaying {
+            stopPlayback()
+            return
+        }
+        guard let recording = selectedRecording else { return }
+        do {
+            let newPlayer = try AVAudioPlayer(contentsOf: recording.url)
+            newPlayer.play()
+            player = newPlayer
+            playButton.title = "■ 停止播放"
+        } catch {
+            show("無法播放：\(error.localizedDescription)", ok: false)
+        }
+    }
+
+    private func stopPlayback() {
+        player?.stop()
+        player = nil
+        playButton.title = "▶ 播放"
+    }
+
+    private var selectedRecording: LabRecordingStore.Recording? {
+        guard let path = recordingPopup.selectedItem?.representedObject as? String else { return nil }
+        return savedRecordings.first { $0.url.path == path }
+    }
+
+    /// Reloads the newest Lab recordings from disk (newest first) and selects `select` (path) or the newest.
+    private func reloadSavedRecordings(select: String?) {
+        savedRecordings = LabRecordingStore.loadAll()
+        recordingPopup.removeAllItems()
+        if savedRecordings.isEmpty {
+            recordingPopup.addItem(withTitle: "（尚無已存的錄音）")
+            recordingPopup.lastItem?.isEnabled = false
+        }
+        let formatter = DateFormatter()
+        formatter.dateFormat = "yyyy-MM-dd HH:mm:ss"
+        for recording in savedRecordings {
+            recordingPopup.addItem(withTitle: String(format: "%@ · %.1f s", formatter.string(from: recording.date), recording.seconds))
+            recordingPopup.lastItem?.representedObject = recording.url.path
+        }
+        if let select, let item = recordingPopup.itemArray.first(where: { ($0.representedObject as? String) == select }) {
+            recordingPopup.select(item)
+        } else if !savedRecordings.isEmpty {
+            recordingPopup.selectItem(at: 0)
+        }
+        updateSavedButtons()
+    }
+
+    private func updateSavedButtons() {
+        let has = selectedRecording != nil
+        let idle = !running && recordStartedAt == nil
+        rerunButton.isEnabled = has && idle
+        playButton.isEnabled = has && recordStartedAt == nil
+        recordingPopup.isEnabled = !savedRecordings.isEmpty && idle
     }
 
     private func startRecording() {
@@ -319,10 +396,21 @@ final class LabPaneController: NSObject, NSTextViewDelegate {
         Logger.shared.log("Lab: recording stopped, audio_s=\(String(format: "%.2f", seconds))")
         guard seconds >= 0.5 else {
             show("錄音太短（\(String(format: "%.1f", seconds)) 秒），請再錄一次。", ok: false)
-            rerunButton.isEnabled = !lastPCM.isEmpty
+            updateSavedButtons()
             return
         }
         lastPCM = pcm
+        var savedPath: String?
+        do {
+            savedPath = try LabRecordingStore.save(pcm: pcm, date: started ?? Date()).path
+        } catch {
+            Logger.shared.log("Lab: saving recording failed: \(error.localizedDescription)")
+        }
+        // Select the newest saved recording; if saving failed, fall back to the in-memory clip.
+        reloadSavedRecordings(select: savedPath)
+        if savedPath == nil {
+            show("錄音存檔失敗，只會用這次的錄音跑。", ok: false)
+        }
         run(pcm: pcm)
     }
 
@@ -340,9 +428,10 @@ final class LabPaneController: NSObject, NSTextViewDelegate {
         let chosen = candidates.filter { checkboxes[$0.id]?.state == .on }
         guard !chosen.isEmpty else {
             show("請至少勾選一個模型。", ok: false)
-            rerunButton.isEnabled = !lastPCM.isEmpty
+            updateSavedButtons()
             return
         }
+        stopPlayback()
         persistSelection()
         persistPrompt()
         runID += 1
@@ -417,7 +506,7 @@ final class LabPaneController: NSObject, NSTextViewDelegate {
     private func setRunning(_ value: Bool) {
         running = value
         recordButton.isEnabled = !value
-        rerunButton.isEnabled = !value && !lastPCM.isEmpty
+        updateSavedButtons()
         checkboxes.values.forEach { $0.isEnabled = !value }
     }
 

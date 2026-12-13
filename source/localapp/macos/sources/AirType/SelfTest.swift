@@ -34,6 +34,10 @@ enum SelfTest {
         if args.contains("--selftest-config") {
             runConfigTest()
         }
+        if let index = args.firstIndex(of: "--selftest-lab-save"), index + 1 < args.count {
+            runLabSaveTest(paths: Array(args[(index + 1)...]))
+            return true
+        }
         if let index = args.firstIndex(of: "--selftest-lab"), index + 1 < args.count {
             runLabTest(path: args[index + 1], ids: index + 2 < args.count ? args[index + 2] : nil)
             return true
@@ -90,6 +94,30 @@ enum SelfTest {
         }
         done.wait()
         exit(0)
+    }
+
+    /// AirType --selftest-lab-save <wav> [<wav> ...]: saves each WAV into the Lab recordings folder (AIRTYPE_HOME aware),
+    /// then lists what is kept. Exercises LabRecordingStore.save / prune / loadAll without UI.
+    private static func runLabSaveTest(paths: [String]) {
+        setvbuf(stdout, nil, _IONBF, 0)
+        let dir = LabRecordingStore.defaultDirectory
+        print("lab recordings dir: \(dir.path)")
+        for path in paths {
+            guard let data = FileManager.default.contents(atPath: path), let pcm = LabRecordingStore.pcmFromWav(data) else {
+                print("cannot read 16kHz mono 16-bit wav \(path)")
+                exit(2)
+            }
+            do {
+                let url = try LabRecordingStore.save(pcm: pcm)
+                print("saved \(url.lastPathComponent) from \((path as NSString).lastPathComponent)")
+            } catch {
+                print("save failed: \(error.localizedDescription)")
+            }
+            Thread.sleep(forTimeInterval: 1.1)
+        }
+        let kept = LabRecordingStore.loadAll()
+        print("files in folder: \(LabRecordingStore.files(in: dir).map(\.lastPathComponent).joined(separator: ", "))")
+        print("kept (newest first): " + kept.map { String(format: "%@ %.2fs", $0.url.lastPathComponent, $0.seconds) }.joined(separator: ", "))
     }
 
     /// AirType --selftest-lab <wav> [id,id]: Settings ▸ Lab compare + merge without UI (see LabPaneController.runSelfTest).
