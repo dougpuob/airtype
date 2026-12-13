@@ -34,6 +34,10 @@ enum SelfTest {
         if args.contains("--selftest-config") {
             runConfigTest()
         }
+        if let index = args.firstIndex(of: "--selftest-lab"), index + 1 < args.count {
+            runLabTest(path: args[index + 1], ids: index + 2 < args.count ? args[index + 2] : nil)
+            return true
+        }
         guard let index = args.firstIndex(of: "--selftest-wav"), index + 1 < args.count else { return false }
         let path = args[index + 1]
         let mode = index + 2 < args.count ? args[index + 2] : "zh-tw"
@@ -86,6 +90,30 @@ enum SelfTest {
         }
         done.wait()
         exit(0)
+    }
+
+    /// AirType --selftest-lab <wav> [id,id]: Settings ▸ Lab compare + merge without UI (see LabPaneController.runSelfTest).
+    private static func runLabTest(path: String, ids: String?) {
+        setvbuf(stdout, nil, _IONBF, 0)
+        guard let data = FileManager.default.contents(atPath: path), data.count > 44 else {
+            print("cannot read \(path)")
+            exit(2)
+        }
+        var pcmStart = 44
+        if let range = data.range(of: Data("data".utf8)) {
+            pcmStart = range.upperBound + 4
+        }
+        let pcm = data.subdata(in: pcmStart..<data.count)
+        let store = ConfigStore()
+        try? store.load()
+        let config = store.config
+        RemoteWhisperSettings.configure(backend: config.backend, auth: config.webui.auth,
+                                        remoteASR: config.remoteASR, profiles: config.remoteASRProfiles)
+        let wanted = ids.map { $0.split(separator: ",").map(String.init) }
+        Task { @MainActor in
+            await LabPaneController.runSelfTest(pcm: pcm, config: config, ids: wanted)
+            exit(0)
+        }
     }
 
     /// `AirType --selftest-config`: lists models for [localapp.remote-asr] (as Settings ▸ Fetch Models does),
