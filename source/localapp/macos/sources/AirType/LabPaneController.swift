@@ -120,31 +120,10 @@ final class LabPaneController: NSObject, NSTextViewDelegate {
         let resetPrompt = NSButton(title: "還原預設 Prompt", target: self, action: #selector(resetMergePrompt))
         resetPrompt.bezelStyle = .rounded
 
-        resultsStack.orientation = .horizontal
-        resultsStack.alignment = .top
+        resultsStack.orientation = .vertical
+        resultsStack.alignment = .leading
         resultsStack.spacing = 10
         resultsStack.translatesAutoresizingMaskIntoConstraints = false
-        let resultsDocument = LabFlippedView()
-        resultsDocument.translatesAutoresizingMaskIntoConstraints = false
-        resultsDocument.addSubview(resultsStack)
-        let resultsScroll = NSScrollView()
-        resultsScroll.hasHorizontalScroller = true
-        resultsScroll.hasVerticalScroller = false
-        resultsScroll.drawsBackground = false
-        resultsScroll.borderType = .noBorder
-        resultsScroll.documentView = resultsDocument
-        resultsScroll.translatesAutoresizingMaskIntoConstraints = false
-        NSLayoutConstraint.activate([
-            resultsStack.topAnchor.constraint(equalTo: resultsDocument.topAnchor),
-            resultsStack.leadingAnchor.constraint(equalTo: resultsDocument.leadingAnchor),
-            resultsStack.trailingAnchor.constraint(equalTo: resultsDocument.trailingAnchor),
-            resultsStack.bottomAnchor.constraint(lessThanOrEqualTo: resultsDocument.bottomAnchor),
-            resultsDocument.topAnchor.constraint(equalTo: resultsScroll.contentView.topAnchor),
-            resultsDocument.leadingAnchor.constraint(equalTo: resultsScroll.contentView.leadingAnchor),
-            resultsDocument.heightAnchor.constraint(equalTo: resultsScroll.contentView.heightAnchor),
-            resultsScroll.heightAnchor.constraint(equalToConstant: 330),
-            resultsScroll.widthAnchor.constraint(equalToConstant: 600)
-        ])
 
         let rows: [NSView] = [
             header,
@@ -157,8 +136,8 @@ final class LabPaneController: NSObject, NSTextViewDelegate {
             hstack([mergeCheckbox, NSTextField(labelWithString: "LLM Profile"), mergeProfilePopup]),
             promptScroll,
             resetPrompt,
-            sectionHeader("RESULTS"),
-            resultsScroll
+            sectionHeader("RESULTS（一個模型一列，LLM 合併在最後）"),
+            resultsStack
         ]
         refresh()
         return scrollWrap(rows)
@@ -375,11 +354,11 @@ final class LabPaneController: NSObject, NSTextViewDelegate {
         let mergeCard: LabResultCard? = mergeCheckbox.state == .on ? LabResultCard(title: "LLM 合併", subtitle: "") : nil
         for card in cards {
             card.setRunning("辨識中…")
-            resultsStack.addArrangedSubview(card.view)
+            addResultRow(card.view)
         }
         if let mergeCard {
             mergeCard.setRunning("等待 ASR 結果…")
-            resultsStack.addArrangedSubview(mergeCard.view)
+            addResultRow(mergeCard.view)
         }
 
         let mode = config.chineseMode.mode
@@ -620,6 +599,12 @@ final class LabPaneController: NSObject, NSTextViewDelegate {
         }
     }
 
+    /// One full-width result row (model name / time / Copy on top, wrapped selectable text below).
+    private func addResultRow(_ row: NSView) {
+        resultsStack.addArrangedSubview(row)
+        row.widthAnchor.constraint(equalTo: resultsStack.widthAnchor).isActive = true
+    }
+
     // MARK: - Helpers
 
     private func show(_ text: String, ok: Bool?) {
@@ -650,6 +635,9 @@ final class LabPaneController: NSObject, NSTextViewDelegate {
         let stack = NSStackView(views: rows)
         stack.orientation = .vertical
         stack.alignment = .leading
+        for row in rows {
+            row.widthAnchor.constraint(equalTo: stack.widthAnchor).isActive = true
+        }
         stack.spacing = 10
         stack.translatesAutoresizingMaskIntoConstraints = false
         let document = LabFlippedView()
@@ -663,7 +651,7 @@ final class LabPaneController: NSObject, NSTextViewDelegate {
         NSLayoutConstraint.activate([
             stack.topAnchor.constraint(equalTo: document.topAnchor, constant: 8),
             stack.leadingAnchor.constraint(equalTo: document.leadingAnchor, constant: 8),
-            stack.trailingAnchor.constraint(lessThanOrEqualTo: document.trailingAnchor, constant: -12),
+            stack.trailingAnchor.constraint(equalTo: document.trailingAnchor, constant: -12),
             stack.bottomAnchor.constraint(equalTo: document.bottomAnchor, constant: -12),
             document.topAnchor.constraint(equalTo: scroll.contentView.topAnchor),
             document.leadingAnchor.constraint(equalTo: scroll.contentView.leadingAnchor),
@@ -711,15 +699,12 @@ private final class LabResultCard: NSObject {
         textView.isRichText = false
         textView.font = .systemFont(ofSize: 13)
         textView.drawsBackground = false
-        textView.isVerticallyResizable = true
-        textView.autoresizingMask = [.width]
+        textView.textContainerInset = NSSize(width: 0, height: 0)
+        textView.textContainer?.lineFragmentPadding = 0
         textView.textContainer?.widthTracksTextView = true
-        let scroll = NSScrollView()
-        scroll.documentView = textView
-        scroll.hasVerticalScroller = true
-        scroll.drawsBackground = false
-        scroll.borderType = .noBorder
-        scroll.translatesAutoresizingMaskIntoConstraints = false
+        textView.isVerticallyResizable = true
+        textView.isHorizontallyResizable = false
+        textView.translatesAutoresizingMaskIntoConstraints = false
 
         copyButton.title = "Copy"
         copyButton.bezelStyle = .rounded
@@ -728,10 +713,16 @@ private final class LabResultCard: NSObject {
         copyButton.action = #selector(copyText)
         copyButton.isEnabled = false
 
-        let stack = NSStackView(views: [titleLabel, subtitleLabel, metaLabel, scroll, copyButton])
+        let grow = NSView()
+        grow.setContentHuggingPriority(.defaultLow, for: .horizontal)
+        let headerRow = NSStackView(views: [titleLabel, subtitleLabel, metaLabel, grow, copyButton])
+        headerRow.orientation = .horizontal
+        headerRow.alignment = .centerY
+        headerRow.spacing = 8
+        let stack = NSStackView(views: [headerRow, textView])
         stack.orientation = .vertical
         stack.alignment = .leading
-        stack.spacing = 4
+        stack.spacing = 6
         stack.translatesAutoresizingMaskIntoConstraints = false
         box.contentView?.addSubview(stack)
         if let content = box.contentView {
@@ -743,11 +734,9 @@ private final class LabResultCard: NSObject {
             ])
         }
         NSLayoutConstraint.activate([
-            box.widthAnchor.constraint(equalToConstant: 270),
-            titleLabel.widthAnchor.constraint(lessThanOrEqualToConstant: 250),
-            subtitleLabel.widthAnchor.constraint(lessThanOrEqualToConstant: 250),
-            scroll.widthAnchor.constraint(equalToConstant: 250),
-            scroll.heightAnchor.constraint(equalToConstant: 210)
+            headerRow.widthAnchor.constraint(equalTo: stack.widthAnchor),
+            textView.widthAnchor.constraint(equalTo: stack.widthAnchor),
+            textView.heightAnchor.constraint(greaterThanOrEqualToConstant: 18)
         ])
     }
 
