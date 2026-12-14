@@ -566,7 +566,7 @@ struct FloatingPanelView: View {
             RoundedRectangle(cornerRadius: Self.cornerRadius, style: .continuous)
                 .stroke(
                     model.errorText == nil
-                        ? phaseColor.opacity(isGlowing ? 0.6 : 1)
+                        ? phaseColor.opacity(isGlowing ? 0.9 : 1)
                         : .red,
                     lineWidth: 1
                 )
@@ -679,8 +679,8 @@ final class ReplayButtonView: NSView {
 }
 
 enum PanelPhaseColor {
-    /// Recording blue: a deeper shade of the menu-bar icon blue (AirTypeIcon.recordingBlue), per Douglas 2026-12-14.
-    static let recording = Color(red: 0.16, green: 0.47, blue: 0.96)
+    /// Recording blue: same as the menu-bar icon blue (AirTypeIcon.recordingBlue), drawn nearly opaque.
+    static let recording = Color(red: 0.34, green: 0.74, blue: 1.0)
     static let asr = Color(red: 0.33, green: 0.91, blue: 0.60)
 }
 
@@ -702,7 +702,7 @@ struct RecordingGlowBorder: View {
                 gradient: Gradient(stops: [
                     .init(color: color.opacity(0), location: 0.0),
                     .init(color: color.opacity(0), location: 0.62),
-                    .init(color: color.opacity(0.7), location: 0.86),
+                    .init(color: color.opacity(0.95), location: 0.86),
                     .init(color: .white, location: 0.97),
                     .init(color: color.opacity(0), location: 1.0)
                 ]),
@@ -731,7 +731,7 @@ struct WaveformView: View {
             HStack(alignment: .center, spacing: spacing) {
                 ForEach(Array(levels.enumerated()), id: \.offset) { _, level in
                     RoundedRectangle(cornerRadius: 1.5)
-                        .fill(color.opacity(0.9))
+                        .fill(color)
                         .frame(width: barWidth, height: barHeight(level, maxHeight: geometry.size.height))
                 }
             }
