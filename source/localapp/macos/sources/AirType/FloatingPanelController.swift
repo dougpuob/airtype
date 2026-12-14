@@ -7,15 +7,18 @@ final class FloatingPanelController {
     // Tall enough that a quiet mic still draws a readable wave (the meter is only ~18pt in the old pill).
     // Each size includes FloatingPanelView.glowInset on every side (room for the recording glow), so the visible
     // rounded rectangle keeps the previous 220x56 / 300x56 / 380x90 dimensions.
-    private let normalSize = NSSize(width: 228, height: 64)
-    private let errorSize = NSSize(width: 308, height: 64)
+    // Two rows: timer + waveform on top, the target app icon below. The extra height (+32pt visible) is added
+    // upward: positioning puts the panel's bottom edge above the caret, so that edge stays where it was.
+    private let normalSize = NSSize(width: 228, height: 96)
+    private let errorSize = NSSize(width: 308, height: 96)
     // localapp: wider panel that shows the streaming (partial) transcript under the timer row.
-    private let textSize = NSSize(width: 388, height: 98)
+    private let textSize = NSSize(width: 388, height: 130)
     // Overlay text: up to `FloatingPanelModel.maxTextLines` lines. Past two lines the panel grows
     // upward (its bottom edge stays where the two-line panel ended) so the newest text stays visible.
     private let textFont = NSFont.systemFont(ofSize: 13, weight: .medium)
     private let textWidth: CGFloat = 380 - 28
-    private var textAnchorTop: CGFloat?
+    /// Bottom edge of the two-line live-text panel; live text grows upward from it.
+    private var textAnchorBottom: CGFloat?
     private let configStore: ConfigStore
     private let onMove: (Double, Double) -> Void
     private let model = FloatingPanelModel()
@@ -29,6 +32,7 @@ final class FloatingPanelController {
     func showPreparing(targetPID: pid_t? = nil) {
         panel.setContentSize(normalSize)
         model.reset()
+        model.setTargetAppIcon(pid: targetPID)
         model.prepare()
         positionNearInsertionPoint(targetPID: targetPID)
         panel.orderFrontRegardless()
@@ -37,6 +41,7 @@ final class FloatingPanelController {
     func showRecording(targetPID: pid_t? = nil) {
         panel.setContentSize(normalSize)
         model.reset()
+        model.setTargetAppIcon(pid: targetPID)
         if !panel.isVisible {
             positionNearInsertionPoint(targetPID: targetPID)
         }
@@ -47,6 +52,7 @@ final class FloatingPanelController {
     func showTranscribing(targetPID: pid_t? = nil) {
         panel.setContentSize(normalSize)
         model.reset()
+        model.setTargetAppIcon(pid: targetPID)
         model.transcribe()
         if !panel.isVisible {
             positionNearInsertionPoint(targetPID: targetPID)
@@ -55,30 +61,28 @@ final class FloatingPanelController {
     }
 
     func hide() {
-        textAnchorTop = nil
+        textAnchorBottom = nil
         model.stop()
         panel.orderOut(nil)
     }
 
-    /// localapp: show the live transcript; keeps the panel's top edge fixed while resizing.
+    /// localapp: show the live transcript; the panel grows upward (bottom edge fixed) while resizing.
     func setPartialText(_ text: String) {
         model.partialText = text
         guard !text.isEmpty else {
-            textAnchorTop = nil
-            resizeKeepingTop(to: normalSize)
+            textAnchorBottom = nil
+            resizeKeepingBottom(to: normalSize)
             return
         }
         let lines = lineCount(for: FloatingPanelModel.displayText(text))
         let lineHeight = ceil(textFont.ascender - textFont.descender + textFont.leading) + 1
         let extra = CGFloat(max(0, lines - 2)) * lineHeight
         let size = NSSize(width: textSize.width, height: textSize.height + extra)
-        if textAnchorTop == nil || panel.frame.size == normalSize {
-            textAnchorTop = panel.frame.maxY
+        if textAnchorBottom == nil || panel.frame.size == normalSize {
+            textAnchorBottom = panel.frame.minY
         }
-        guard let anchorTop = textAnchorTop, panel.frame.size != size else { return }
-        // <= 2 lines: top stays put. > 2 lines: bottom stays where the two-line panel ended,
-        // so the whole window moves up instead of growing down / off screen.
-        let bottom = anchorTop - textSize.height
+        guard let bottom = textAnchorBottom, panel.frame.size != size else { return }
+        // Bottom stays where the panel without live text sat (above the caret), so extra lines grow upward.
         var frame = NSRect(x: panel.frame.midX - size.width / 2, y: bottom, width: size.width, height: size.height)
         let visible = screenFrame(containing: NSPoint(x: panel.frame.midX, y: panel.frame.midY))
         if frame.maxY > visible.maxY { frame.origin.y = visible.maxY - frame.height }
@@ -111,9 +115,9 @@ final class FloatingPanelController {
         panel.orderFrontRegardless()
     }
 
-    private func resizeKeepingTop(to size: NSSize) {
+    private func resizeKeepingBottom(to size: NSSize) {
         guard panel.frame.size != size else { return }
-        let top = panel.frame.maxY
+        let top = panel.frame.minY + size.height
         let centerX = panel.frame.midX
         let frame = NSRect(x: centerX - size.width / 2, y: top - size.height, width: size.width, height: size.height)
         panel.setFrame(frame, display: true)
@@ -121,6 +125,7 @@ final class FloatingPanelController {
 
     func showMicrophoneError(_ message: String) {
         panel.setContentSize(errorSize)
+        model.setTargetAppIcon(pid: NSWorkspace.shared.frontmostApplication?.processIdentifier)
         model.showError(message)
         positionPanel()
         panel.orderFrontRegardless()
@@ -278,6 +283,23 @@ final class FloatingPanelModel: ObservableObject {
     @Published var partialText = ""
     /// True only while audio is being captured; drives the light that travels around the panel border.
     @Published var isRecording = false
+    /// Icon of the app that was frontmost when the dictation started (nil = no icon row content).
+    @Published var targetAppIcon: NSImage?
+
+    func setTargetAppIcon(pid: pid_t?) {
+        guard let pid, let app = NSRunningApplication(processIdentifier: pid) else {
+            targetAppIcon = nil
+            return
+        }
+        if let icon = app.icon {
+            targetAppIcon = icon
+        } else if let bundleID = app.bundleIdentifier,
+                  let url = NSWorkspace.shared.urlForApplication(withBundleIdentifier: bundleID) {
+            targetAppIcon = NSWorkspace.shared.icon(forFile: url.path)
+        } else {
+            targetAppIcon = nil
+        }
+    }
 
     static let maxTextLines = 5
     /// Tail of the transcript shown in the overlay (head-truncated past `maxTextLines`).
@@ -374,13 +396,16 @@ struct FloatingPanelView: View {
     var body: some View {
         Group {
             if let errorText = model.errorText {
-                HStack(spacing: 6) {
-                    Image(systemName: "exclamationmark.triangle.fill")
-                    Text(errorText)
-                        .lineLimit(1)
+                VStack(spacing: 4) {
+                    HStack(spacing: 6) {
+                        Image(systemName: "exclamationmark.triangle.fill")
+                        Text(errorText)
+                            .lineLimit(1)
+                    }
+                    .font(.system(size: 12, weight: .bold, design: .default))
+                    .foregroundStyle(.red)
+                    targetAppIconView
                 }
-                .font(.system(size: 12, weight: .bold, design: .default))
-                .foregroundStyle(.red)
             } else {
               VStack(alignment: .leading, spacing: 2) {
                 HStack(spacing: 6) {
@@ -405,6 +430,7 @@ struct FloatingPanelView: View {
                             .frame(width: 140, height: 38)
                     }
                 }
+                targetAppIconView
                 if !model.partialText.isEmpty {
                     Text(FloatingPanelModel.displayText(model.partialText))
                         .font(.system(size: 13, weight: .medium))
@@ -442,6 +468,23 @@ struct FloatingPanelView: View {
         .animation(.easeInOut(duration: 0.25), value: model.isRecording)
         // Room for the outer glow inside the borderless (transparent) window.
         .padding(Self.glowInset)
+    }
+
+    /// Target app icon under the timer row. Keeps the row's height when there is no icon, so the layout is stable.
+    @ViewBuilder
+    private var targetAppIconView: some View {
+        Group {
+            if let icon = model.targetAppIcon {
+                Image(nsImage: icon)
+                    .resizable()
+                    .interpolation(.high)
+                    .aspectRatio(contentMode: .fit)
+            } else {
+                Color.clear
+            }
+        }
+        .frame(width: 28, height: 28)
+        .frame(maxWidth: .infinity, alignment: .center)
     }
 
     /// Rounded rectangle (was a 28pt capsule).
