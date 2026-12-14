@@ -1,5 +1,6 @@
 import AppKit
 import ApplicationServices
+import Combine
 import SwiftUI
 
 @MainActor
@@ -9,7 +10,8 @@ final class FloatingPanelController {
     // rounded rectangle keeps the previous 220x56 / 300x56 / 380x90 dimensions.
     // Two rows: timer + waveform on top, the target app icon below. The extra height (+32pt visible) is added
     // upward: positioning puts the panel's bottom edge above the caret, so that edge stays where it was.
-    private let normalSize = NSSize(width: 228, height: 96)
+    // Width 236 = glow inset + padding + timer + waveform + the 18pt "previous input" slot on the right of the waveform.
+    private let normalSize = NSSize(width: 236, height: 96)
     private let errorSize = NSSize(width: 308, height: 96)
     // localapp: wider panel that shows the streaming (partial) transcript under the timer row.
     private let textSize = NSSize(width: 388, height: 130)
@@ -23,6 +25,9 @@ final class FloatingPanelController {
     private let onMove: (Double, Double) -> Void
     private let model = FloatingPanelModel()
     private lazy var panel: NSPanel = makePanel()
+    private var cancellables = Set<AnyCancellable>()
+    /// "Previous input" button clicked (recording only); the coordinator stops the recording and replays the last one.
+    var onReplayPrevious: (() -> Void)?
 
     init(configStore: ConfigStore, onMove: @escaping (Double, Double) -> Void) {
         self.configStore = configStore
@@ -38,10 +43,11 @@ final class FloatingPanelController {
         panel.orderFrontRegardless()
     }
 
-    func showRecording(targetPID: pid_t? = nil) {
+    func showRecording(targetPID: pid_t? = nil, canReplayPrevious: Bool = false) {
         panel.setContentSize(normalSize)
         model.reset()
         model.setTargetAppIcon(pid: targetPID)
+        model.canReplayPrevious = canReplayPrevious
         if !panel.isVisible {
             positionNearInsertionPoint(targetPID: targetPID)
         }
@@ -163,7 +169,32 @@ final class FloatingPanelController {
         panel.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary]
         panel.hidesOnDeactivate = false
         panel.isReleasedWhenClosed = false
-        panel.contentView = NSHostingView(rootView: rootView)
+        // Container: SwiftUI content + an AppKit "previous input" button on top (top-right). The button is a real
+        // NSView so its click is handled here, never starts a panel drag, and never activates the app.
+        let container = NSView(frame: NSRect(origin: .zero, size: normalSize))
+        let hosting = NSHostingView(rootView: rootView)
+        hosting.frame = container.bounds
+        hosting.autoresizingMask = [.width, .height]
+        container.addSubview(hosting)
+        let button = ReplayButtonView(frame: NSRect(
+            x: normalSize.width - FloatingPanelView.replayRightInset - FloatingPanelView.replaySlot,
+            y: normalSize.height - FloatingPanelView.replayTopInset - FloatingPanelView.replaySlot,
+            width: FloatingPanelView.replaySlot,
+            height: FloatingPanelView.replaySlot
+        ))
+        // Pinned to the top-right corner when the panel is resized (live text grows the panel upward).
+        button.autoresizingMask = [.minXMargin, .minYMargin]
+        button.isHidden = true
+        button.onClick = { [weak self] in self?.onReplayPrevious?() }
+        container.addSubview(button)
+        panel.contentView = container
+        // Visible only while recording, with a previous recording available, and no error shown.
+        model.$isRecording
+            .combineLatest(model.$canReplayPrevious, model.$errorText)
+            .map { recording, canReplay, error in recording && canReplay && error == nil }
+            .removeDuplicates()
+            .sink { [weak button] visible in button?.isHidden = !visible }
+            .store(in: &cancellables)
         // Pill is always movable; drag updates saved position ratios used as insertion-point fallback.
         panel.onDrag = { [weak self] frame in
             self?.save(frame: frame)
@@ -283,6 +314,8 @@ final class FloatingPanelModel: ObservableObject {
     @Published var partialText = ""
     /// True only while audio is being captured; drives the light that travels around the panel border.
     @Published var isRecording = false
+    /// A previous recording exists (shows the "previous input" button while recording).
+    @Published var canReplayPrevious = false
     /// Icon of the app that was frontmost when the dictation started (nil = no icon row content).
     @Published var targetAppIcon: NSImage?
 
@@ -371,6 +404,7 @@ final class FloatingPanelModel: ObservableObject {
 
     func reset() {
         isRecording = false
+        canReplayPrevious = false
         partialText = ""
         isTranscribing = false
         transcribingDots = ""
@@ -428,6 +462,8 @@ struct FloatingPanelView: View {
                     if !model.isTranscribing {
                         WaveformView(levels: model.levels)
                             .frame(width: 140, height: 38)
+                        // Room for the AppKit "previous input" button (see makePanel).
+                        Color.clear.frame(width: Self.replaySlot, height: Self.replaySlot)
                     }
                 }
                 targetAppIconView
@@ -445,7 +481,9 @@ struct FloatingPanelView: View {
         }
         .padding(.horizontal, 8)
         .padding(.vertical, 6)
-        .frame(maxWidth: .infinity, maxHeight: .infinity)
+        // Normal content is top-aligned (so the button above lines up with the timer row); errors stay centred.
+        .padding(.top, model.errorText == nil ? Self.contentTopNudge : 0)
+        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: model.errorText == nil ? .topLeading : .center)
         .background(
             RoundedRectangle(cornerRadius: Self.cornerRadius, style: .continuous)
                 .fill(Color(red: 0.09, green: 0.11, blue: 0.13))
@@ -491,6 +529,65 @@ struct FloatingPanelView: View {
     /// Rounded rectangle (was a 28pt capsule).
     static let cornerRadius: CGFloat = 12
     static let glowInset: CGFloat = 4
+    /// "Previous input" button: size, and its distance from the panel's right / top edge. The timer/waveform row is
+    /// 38pt tall and starts glowInset + 6 (padding) + contentTopNudge from the top, so the button is centred on it.
+    static let replaySlot: CGFloat = 18
+    static let contentTopNudge: CGFloat = 4
+    static let replayRightInset: CGFloat = glowInset + 8
+    static let replayTopInset: CGFloat = glowInset + 6 + contentTopNudge + (38 - replaySlot) / 2
+}
+
+/// Small icon-only button at the top-right of the floating panel (tooltip "previous input").
+/// Handles its own mouse events: first click works without activating AirType, and it never moves the panel.
+final class ReplayButtonView: NSView {
+    var onClick: (() -> Void)?
+    private let imageView = NSImageView()
+    private var hovering = false { didSet { updateAppearance() } }
+    private var pressing = false { didSet { updateAppearance() } }
+
+    override init(frame frameRect: NSRect) {
+        super.init(frame: frameRect)
+        wantsLayer = true
+        layer?.cornerRadius = frameRect.width / 2
+        toolTip = "previous input"
+        let config = NSImage.SymbolConfiguration(pointSize: 11, weight: .semibold)
+        imageView.image = NSImage(systemSymbolName: "arrow.uturn.backward", accessibilityDescription: "previous input")?
+            .withSymbolConfiguration(config)
+        imageView.imageScaling = .scaleProportionallyDown
+        imageView.frame = bounds
+        imageView.autoresizingMask = [.width, .height]
+        addSubview(imageView)
+        addTrackingArea(NSTrackingArea(
+            rect: .zero,
+            options: [.mouseEnteredAndExited, .activeAlways, .inVisibleRect],
+            owner: self,
+            userInfo: nil
+        ))
+        updateAppearance()
+    }
+
+    required init?(coder: NSCoder) { fatalError("init(coder:) has not been implemented") }
+
+    override var acceptsFirstResponder: Bool { false }
+    override var mouseDownCanMoveWindow: Bool { false }
+    override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
+    // The image view must not swallow clicks.
+    override func hitTest(_ point: NSPoint) -> NSView? { !isHidden && frame.contains(point) ? self : nil }
+
+    override func mouseEntered(with event: NSEvent) { hovering = true }
+    override func mouseExited(with event: NSEvent) { hovering = false; pressing = false }
+    override func mouseDown(with event: NSEvent) { pressing = true }
+    override func mouseUp(with event: NSEvent) {
+        let inside = bounds.contains(convert(event.locationInWindow, from: nil))
+        pressing = false
+        if inside { onClick?() }
+    }
+
+    private func updateAppearance() {
+        imageView.contentTintColor = NSColor.white.withAlphaComponent(hovering || pressing ? 1.0 : 0.7)
+        let fill: CGFloat = pressing ? 0.28 : (hovering ? 0.16 : 0)
+        layer?.backgroundColor = NSColor.white.withAlphaComponent(fill).cgColor
+    }
 }
 
 /// A light that travels around the rounded-rect border while recording: a rotating angular gradient

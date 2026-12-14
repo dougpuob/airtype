@@ -37,6 +37,9 @@ enum SelfTest {
         if args.contains("--selftest-dashboard") {
             runDashboardTest()
         }
+        if let index = args.firstIndex(of: "--selftest-last-input") {
+            runLastInputTest(wavPath: index + 1 < args.count ? args[index + 1] : nil)
+        }
         if let index = args.firstIndex(of: "--selftest-lab-save"), index + 1 < args.count {
             runLabSaveTest(paths: Array(args[(index + 1)...]))
             return true
@@ -149,6 +152,81 @@ enum SelfTest {
 
     /// `AirType --selftest-config`: lists models for [localapp.remote-asr] (as Settings ▸ Fetch Models does),
     /// then rewrites config.json through the same save path as the Settings window and exits.
+    /// AirType --selftest-last-input [wav]: LastInputStore round trip under AIRTYPE_HOME (use a scratch dir), then, with a
+    /// 16 kHz mono wav, the replay path: save the wav as the last input, load it back, and transcribe the loaded audio
+    /// with the selected engine fed in 100 ms chunks (cancel -> startSession -> feed -> finish, as the panel button does).
+    private static func runLastInputTest(wavPath: String?) -> Never {
+        setvbuf(stdout, nil, _IONBF, 0)
+        print("file: \(LastInputStore.fileURL.path)")
+        var failed = 0
+        func check(_ ok: Bool, _ label: String) {
+            print((ok ? "ok   " : "FAIL ") + label)
+            if !ok { failed += 1 }
+        }
+        try? FileManager.default.removeItem(at: LastInputStore.fileURL)
+        check(!LastInputStore.hasPrevious, "no previous before first save")
+        check(LastInputStore.load() == nil, "load() is nil before first save")
+        LastInputStore.save(pcm: Data())
+        check(!LastInputStore.hasPrevious, "empty audio is not stored")
+        let first = Data((0..<32_000).flatMap { i -> [UInt8] in
+            let v = Int16(truncatingIfNeeded: i % 2000 - 1000)
+            return [UInt8(truncatingIfNeeded: v), UInt8(truncatingIfNeeded: v >> 8)]
+        })
+        LastInputStore.save(pcm: first)
+        check(LastInputStore.hasPrevious, "hasPrevious after save")
+        check(LastInputStore.load() == first, "load returns the saved PCM byte for byte (\(first.count) bytes)")
+        let second = first.prefix(16_000) + Data(repeating: 7, count: 100)
+        LastInputStore.save(pcm: Data(second))
+        check(LastInputStore.load() == Data(second), "second save overwrites the first")
+        let header = (try? Data(contentsOf: LastInputStore.fileURL).prefix(4)).map { String(decoding: $0, as: UTF8.self) }
+        check(header == "RIFF", "file is a WAV")
+        guard let wavPath else { exit(failed == 0 ? 0 : 1) }
+
+        guard let data = FileManager.default.contents(atPath: wavPath), let pcm = LabRecordingStore.pcmFromWav(data) else {
+            print("cannot read 16 kHz mono 16-bit wav \(wavPath)")
+            exit(2)
+        }
+        LastInputStore.save(pcm: pcm)
+        guard let loaded = LastInputStore.load() else { print("FAIL load after wav save"); exit(1) }
+        check(loaded == pcm, "wav PCM round trip")
+        let kind = ASREngineKind.current
+        if kind.isRemote {
+            let store = ConfigStore()
+            try? store.load()
+            RemoteWhisperSettings.configure(backend: store.config.backend, auth: store.config.webui.auth, remoteASR: store.config.remoteASR)
+        }
+        let engine = kind.makeEngine()
+        print("engine: \(engine.kind.rawValue)")
+        let ready = DispatchSemaphore(value: 0)
+        engine.load { state in
+            guard state == .ready else { print("load failed: \(state)"); exit(1) }
+            ready.signal()
+        }
+        ready.wait()
+        let started = Date()
+        // Simulates the live session that the click replaces, then swaps it for the stored audio.
+        engine.startSession(language: kind.isRemote ? "zh-tw" : "zh") { _ in }
+        engine.feed(Data(repeating: 0, count: 3_200))
+        engine.cancel()
+        engine.startSession(language: kind.isRemote ? "zh-tw" : "zh") { _ in }
+        let chunk = 1600 * MemoryLayout<Int16>.size
+        var offset = loaded.startIndex
+        while offset < loaded.endIndex {
+            let end = min(offset + chunk, loaded.endIndex)
+            engine.feed(loaded.subdata(in: offset..<end))
+            offset = end
+        }
+        let done = DispatchSemaphore(value: 0)
+        engine.finish { raw in
+            let text = TranscriptFormatter.format(raw, mode: "zh-tw")
+            print(String(format: "[replay result after %.2fs] %@", Date().timeIntervalSince(started), text))
+            check(!text.isEmpty, "replay produced a transcript")
+            done.signal()
+        }
+        done.wait()
+        exit(failed == 0 ? 0 : 1)
+    }
+
     /// AirType --selftest-dashboard: WordCounter cases, then opens history.sqlite under AIRTYPE_HOME (point it at a COPY),
     /// which runs the schema migration + word_count backfill, and prints the Dashboard aggregates with timing.
     private static func runDashboardTest() -> Never {
