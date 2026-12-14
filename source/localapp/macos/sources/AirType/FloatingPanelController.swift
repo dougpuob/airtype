@@ -11,8 +11,9 @@ final class FloatingPanelController {
     // Two rows: timer + waveform on top, the target app icon below. The extra height (+32pt visible) is added
     // upward: positioning puts the panel's bottom edge above the caret, so that edge stays where it was.
     // Width 236 = glow inset + padding + timer + waveform + the 18pt "previous input" slot on the right of the waveform.
-    private let normalSize = NSSize(width: 236, height: 96)
-    private let errorSize = NSSize(width: 308, height: 96)
+    // Height 108 = 96 + 12 for the target app name under the icon.
+    private let normalSize = NSSize(width: 236, height: 108)
+    private let errorSize = NSSize(width: 308, height: 108)
     // localapp: wider panel that shows the streaming (partial) transcript under the timer row.
     private let textSize = NSSize(width: 388, height: 130)
     // Overlay text: up to `FloatingPanelModel.maxTextLines` lines. Past two lines the panel grows
@@ -433,8 +434,8 @@ struct RemotePreviewLayout {
     static let maxWidthFactor: CGFloat = 2
     static let maxWidthScreenFraction: CGFloat = 0.6
     static let maxHeightScreenFraction: CGFloat = 0.5
-    /// Height of the icon row (target app icon), which the first text line shares.
-    static let iconRowHeight: CGFloat = 28
+    /// Height of the icon row (target app icon + its name), which the first text line shares.
+    static let iconRowHeight: CGFloat = 40
 
     static func textAreaWidth(panelWidth: CGFloat) -> CGFloat {
         panelWidth - horizontalChrome - textLeadingInset - textTrailingInset
@@ -501,12 +502,16 @@ final class FloatingPanelModel: ObservableObject {
     @Published var canReplayPrevious = false
     /// Icon of the app that was frontmost when the dictation started (nil = no icon row content).
     @Published var targetAppIcon: NSImage?
+    /// Name of that app, shown under its icon.
+    @Published var targetAppName = ""
 
     func setTargetAppIcon(pid: pid_t?) {
         guard let pid, let app = NSRunningApplication(processIdentifier: pid) else {
             targetAppIcon = nil
+            targetAppName = ""
             return
         }
+        targetAppName = app.localizedName ?? app.bundleIdentifier ?? ""
         if let icon = app.icon {
             targetAppIcon = icon
         } else if let bundleID = app.bundleIdentifier,
@@ -679,7 +684,7 @@ struct FloatingPanelView: View {
                             .truncationMode(.head)
                             .fixedSize(horizontal: false, vertical: true)
                             .frame(maxWidth: .infinity, alignment: .leading)
-                            .padding(.leading, Self.timerSlotWidth + 6 - 28)
+                            .padding(.leading, 6)
                             .padding(.trailing, RemotePreviewLayout.textTrailingInset)
                     }
                 }
@@ -731,38 +736,37 @@ struct FloatingPanelView: View {
     /// The travelling light runs while recording and while waiting for ASR.
     private var isGlowing: Bool { (model.isRecording || model.isTranscribing) && model.errorText == nil }
 
-    /// The 28x28 target app icon without the expanding leading frame, so the preview text beside it gets the rest.
+    /// Target app icon column: exactly as wide as the timer slot, so the 28x28 icon is centred between the timer's
+    /// left and right edges; the app name sits under it, centred, and is cut with "…" when wider than the timer slot.
     @ViewBuilder
     private var targetAppIconOnly: some View {
-        Group {
-            if let icon = model.targetAppIcon {
-                Image(nsImage: icon)
-                    .resizable()
-                    .interpolation(.high)
-                    .aspectRatio(contentMode: .fit)
-            } else {
-                Color.clear
+        VStack(spacing: 1) {
+            Group {
+                if let icon = model.targetAppIcon {
+                    Image(nsImage: icon)
+                        .resizable()
+                        .interpolation(.high)
+                        .aspectRatio(contentMode: .fit)
+                } else {
+                    Color.clear
+                }
             }
+            .frame(width: 28, height: 28)
+            Text(model.targetAppName)
+                .font(.system(size: 9, weight: .medium))
+                .foregroundStyle(.white.opacity(0.75))
+                .lineLimit(1)
+                .truncationMode(.tail)
+                .frame(width: Self.timerSlotWidth, height: 11)
         }
-        .frame(width: 28, height: 28)
+        .frame(width: Self.timerSlotWidth)
     }
 
-    /// Target app icon under the timer row. Keeps the row's height when there is no icon, so the layout is stable.
+    /// Target app icon column under the timer row. Keeps the row's height when there is no icon, so the layout is stable.
     @ViewBuilder
     private var targetAppIconView: some View {
-        Group {
-            if let icon = model.targetAppIcon {
-                Image(nsImage: icon)
-                    .resizable()
-                    .interpolation(.high)
-                    .aspectRatio(contentMode: .fit)
-            } else {
-                Color.clear
-            }
-        }
-        .frame(width: 28, height: 28)
-        // Far left, under the timer: left edge aligned with the timer text's left edge.
-        .frame(maxWidth: .infinity, alignment: .leading)
+        targetAppIconOnly
+            .frame(maxWidth: .infinity, alignment: .leading)
     }
 
     /// Rounded rectangle (was a 28pt capsule).
