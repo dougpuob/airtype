@@ -547,7 +547,13 @@ final class AirTypeCoordinator: NSObject, ObservableObject, NSMenuDelegate {
         guard recordingState == .recording, activeInputID == inputID else { return }
         let display = TranscriptFormatter.format(raw, mode: mode)
         latestDisplayText = display
-        floatingPanel?.setPartialText(display)
+        if engine.kind.isRemote {
+            // Remote previews (whole-recording uploads every 5 s) only replace the waveform in the panel's top row;
+            // Live Typing is off for remote (liveTypingActive), so nothing is typed into the target app.
+            floatingPanel?.setSlotText(display)
+        } else {
+            floatingPanel?.setPartialText(display)
+        }
         if liveTypingActive, targetIsFrontmost, AXIsProcessTrusted() {
             liveTyper.apply(display)
         }
@@ -603,6 +609,8 @@ final class AirTypeCoordinator: NSObject, ObservableObject, NSMenuDelegate {
                 }
             }
             liveTyper.reset()
+            // The panel text belongs to the recording that was just set aside, not to the replayed one.
+            floatingPanel?.setSlotText("")
             feedPreviousRecording(previousPCM)
             deliveryStartedAt = Date()
             if !archiveDirectory.isEmpty, let inputID {

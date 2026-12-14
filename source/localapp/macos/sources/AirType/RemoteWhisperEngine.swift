@@ -5,8 +5,11 @@ import Foundation
 /// This app never starts uvicorn itself (no BackendProcessManager): the WebUI must already be running at the
 /// selected endpoint (e.g. https://airtype.dougpuob.uk on msm4max, or http://localhost:8003).
 ///
-/// Not streaming: PCM is buffered while recording and uploaded once on stop, so there are no partial results
-/// (Live Typing is disabled while Remote is selected; the final text is pasted on stop).
+/// Not streaming. PCM is buffered while recording and uploaded once on stop; that final text is what gets pasted
+/// (Live Typing is disabled while Remote is selected). Test feature: while recording, every partialIntervalSeconds
+/// (default 5 s, env AIRTYPE_REMOTE_PARTIAL_SEC, 0 = off) the WHOLE recording so far is uploaded as a preview
+/// (0-5 s, 0-10 s, 0-15 s ...). Previews have no retries, are skipped while the previous one is still in flight,
+/// and only feed the floating panel (onUpdate), never the target app.
 
 /// Wire protocol of the remote server.
 enum RemoteASRProtocol: String, CaseIterable {
@@ -208,6 +211,28 @@ enum RemoteWhisperSettings {
     }
 }
 
+/// One partial (preview) upload, for the evaluation log and --selftest-remote-partial.
+struct RemotePartialEvent {
+    var seq: Int
+    var audioSeconds: Double
+    var wavBytes: Int
+    var latencyMs: Int
+    var textChars: Int
+    /// applied | skipped_in_flight | skipped_too_short | skipped_empty | stale_older | stale_session_ended | failed
+    var outcome: String
+    var text: String
+}
+
+/// The final (hotkey stop) upload.
+struct RemoteFinalEvent {
+    var audioSeconds: Double
+    var wavBytes: Int
+    var latencyMs: Int
+    var textChars: Int
+    var retries: Int
+    var text: String
+}
+
 final class RemoteWhisperEngine: ASREngine {
     let kind: ASREngineKind = .remoteWhisper
     private(set) var state: ASREngineState = .notLoaded
@@ -222,6 +247,30 @@ final class RemoteWhisperEngine: ASREngine {
     private var task: Task<Void, Never>?
     /// Called on the main queue just before each retry (1...3) after a failed ASR request.
     var onRetry: ((Int) -> Void)?
+    /// Evaluation hooks (any thread). Every partial / final request is also written to the run log.
+    var onPartialEvent: ((RemotePartialEvent) -> Void)?
+    var onFinalEvent: ((RemoteFinalEvent) -> Void)?
+
+    /// Seconds between partial uploads while recording.
+    static let partialIntervalDefaultSeconds: Double = 5
+    /// AIRTYPE_REMOTE_PARTIAL_SEC overrides the default; 0 disables partials. Unset, negative or unparsable = default.
+    static var partialIntervalSeconds: Double {
+        guard let raw = ProcessInfo.processInfo.environment["AIRTYPE_REMOTE_PARTIAL_SEC"]?
+            .trimmingCharacters(in: .whitespacesAndNewlines), !raw.isEmpty,
+              let value = Double(raw), value >= 0 else { return partialIntervalDefaultSeconds }
+        return value
+    }
+
+    // Partial-upload state, all guarded by lock.
+    private var onUpdate: ((String) -> Void)?
+    private var partialActive = false
+    private var partialInterval: Double = 0
+    private var partialTimer: DispatchSourceTimer?
+    private var partialTask: Task<Void, Never>?
+    private var partialInFlight = false
+    private var partialSeq = 0
+    private var newestAppliedSeq = 0
+    private let partialQueue = DispatchQueue(label: "airtype.remote-asr.partial")
 
     private static let sampleRate = 16_000
     /// Same guard as AudioRecorder.stopAndMakeWav: under ~1 s of audio is not worth a round trip.
@@ -255,13 +304,113 @@ final class RemoteWhisperEngine: ASREngine {
         pcm = Data()
         self.language = RemoteWhisperSettings.webuiLanguage(forMode: language)
         self.openAILanguage = RemoteWhisperSettings.openAILanguage(forMode: language)
+        stopPartialsLocked()
+        partialSeq = 0
+        newestAppliedSeq = 0
+        self.onUpdate = onUpdate
+        partialInterval = Self.partialIntervalSeconds
+        partialActive = partialInterval > 0
         lock.unlock()
     }
 
     func feed(_ data: Data) {
         lock.lock()
         pcm.append(data)
+        // The partial clock starts with the first audio, so the ticks line up with the recording.
+        if partialActive, partialTimer == nil {
+            let session = sessionID
+            let timer = DispatchSource.makeTimerSource(queue: partialQueue)
+            timer.schedule(deadline: .now() + partialInterval, repeating: partialInterval)
+            timer.setEventHandler { [weak self] in self?.partialTick(session: session) }
+            partialTimer = timer
+            timer.resume()
+        }
         lock.unlock()
+    }
+
+    /// Stops the partial timer and cancels an in-flight partial request. Caller holds lock.
+    private func stopPartialsLocked() {
+        partialActive = false
+        partialTimer?.cancel()
+        partialTimer = nil
+        partialTask?.cancel()
+        partialTask = nil
+        partialInFlight = false
+    }
+
+    private func partialTick(session: Int) {
+        lock.lock()
+        guard partialActive, session == sessionID else { lock.unlock(); return }
+        partialSeq += 1
+        let seq = partialSeq
+        let recorded = pcm
+        let audioSeconds = Double(recorded.count) / Double(Self.sampleRate * MemoryLayout<Int16>.size)
+        if partialInFlight || recorded.count <= Self.minimumPCMBytes {
+            lock.unlock()
+            let outcome = recorded.count <= Self.minimumPCMBytes ? "skipped_too_short" : "skipped_in_flight"
+            report(partial: RemotePartialEvent(seq: seq, audioSeconds: audioSeconds, wavBytes: 0, latencyMs: 0,
+                                               textChars: 0, outcome: outcome, text: ""))
+            return
+        }
+        partialInFlight = true
+        let language = self.language
+        let openAILanguage = self.openAILanguage
+        let target = target
+        let client = client
+        // The Task body takes lock when it finishes, so it cannot get ahead of the assignment below.
+        partialTask = Task { [weak self] in
+            let wav = Self.makeWav(pcm: recorded, sampleRate: Self.sampleRate)
+            let started = Date()
+            var text = ""
+            var failed = false
+            do {
+                // One attempt only: a failed preview is simply dropped.
+                text = Self.flattenSegments(try await client.transcribe(
+                    wavData: wav, target: target, webuiLanguage: language, openAILanguage: openAILanguage))
+            } catch {
+                failed = true
+            }
+            let latencyMs = Int(Date().timeIntervalSince(started) * 1000)
+            self?.partialFinished(session: session, seq: seq, audioSeconds: audioSeconds, wavBytes: wav.count,
+                                  latencyMs: latencyMs, text: text, failed: failed)
+        }
+        lock.unlock()
+    }
+
+    private func partialFinished(session: Int, seq: Int, audioSeconds: Double, wavBytes: Int,
+                                 latencyMs: Int, text: String, failed: Bool) {
+        lock.lock()
+        let live = partialActive && session == sessionID
+        var outcome: String
+        var deliver: ((String) -> Void)?
+        if !live {
+            outcome = "stale_session_ended"
+        } else {
+            partialInFlight = false
+            partialTask = nil
+            if failed {
+                outcome = "failed"
+            } else if text.isEmpty {
+                outcome = "skipped_empty"
+            } else if seq <= newestAppliedSeq {
+                outcome = "stale_older"
+            } else {
+                newestAppliedSeq = seq
+                outcome = "applied"
+                deliver = onUpdate
+            }
+        }
+        lock.unlock()
+        report(partial: RemotePartialEvent(seq: seq, audioSeconds: audioSeconds, wavBytes: wavBytes, latencyMs: latencyMs,
+                                           textChars: text.count, outcome: outcome, text: text))
+        deliver?(text)
+    }
+
+    private func report(partial e: RemotePartialEvent) {
+        Logger.shared.log(String(
+            format: "Remote partial #%d: audio_sec=%.2f, wav_bytes=%d, latency_ms=%d, text_chars=%d, result=%@",
+            e.seq, e.audioSeconds, e.wavBytes, e.latencyMs, e.textChars, e.outcome))
+        onPartialEvent?(e)
     }
 
     func finish(completion: @escaping (String) -> Void) {
@@ -271,6 +420,9 @@ final class RemoteWhisperEngine: ASREngine {
         let language = self.language
         let openAILanguage = self.openAILanguage
         let session = sessionID
+        // Hotkey stop: no more previews, and an in-flight preview is cancelled so it cannot compete with the final upload.
+        stopPartialsLocked()
+        onUpdate = nil
         lock.unlock()
 
         guard recorded.count > Self.minimumPCMBytes else {
@@ -281,6 +433,8 @@ final class RemoteWhisperEngine: ASREngine {
         let wav = Self.makeWav(pcm: recorded, sampleRate: Self.sampleRate)
         let target = target
         let client = client
+        let audioSeconds = Double(recorded.count) / Double(Self.sampleRate * MemoryLayout<Int16>.size)
+        let finalStartedAt = Date()
         task = Task { [weak self] in
             var text = ""
             let maxRetries = 3
@@ -306,6 +460,12 @@ final class RemoteWhisperEngine: ASREngine {
             }
             guard let self else { return }
             if !self.isCurrent(session) || Task.isCancelled { return }
+            let latencyMs = Int(Date().timeIntervalSince(finalStartedAt) * 1000)
+            Logger.shared.log(String(
+                format: "Remote final: audio_sec=%.2f, wav_bytes=%d, latency_ms=%d, text_chars=%d, retries=%d",
+                audioSeconds, wav.count, latencyMs, text.count, retries))
+            self.onFinalEvent?(RemoteFinalEvent(audioSeconds: audioSeconds, wavBytes: wav.count, latencyMs: latencyMs,
+                                                textChars: text.count, retries: retries, text: text))
             completion(text)
         }
     }
@@ -320,6 +480,8 @@ final class RemoteWhisperEngine: ASREngine {
         lock.lock()
         sessionID += 1
         pcm = Data()
+        stopPartialsLocked()
+        onUpdate = nil
         lock.unlock()
         task?.cancel()
         task = nil

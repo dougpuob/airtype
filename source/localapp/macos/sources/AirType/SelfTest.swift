@@ -37,6 +37,9 @@ enum SelfTest {
         if args.contains("--selftest-dashboard") {
             runDashboardTest()
         }
+        if let index = args.firstIndex(of: "--selftest-remote-partial") {
+            runRemotePartialTest(wavPath: index + 1 < args.count && !args[index + 1].hasPrefix("--") ? args[index + 1] : nil)
+        }
         if let index = args.firstIndex(of: "--selftest-last-input") {
             runLastInputTest(wavPath: index + 1 < args.count ? args[index + 1] : nil)
         }
@@ -152,6 +155,66 @@ enum SelfTest {
 
     /// `AirType --selftest-config`: lists models for [localapp.remote-asr] (as Settings ▸ Fetch Models does),
     /// then rewrites config.json through the same save path as the Settings window and exits.
+    /// AirType --selftest-remote-partial [wav]: feeds a 16 kHz mono wav (default: the stored last input) into the
+    /// RemoteWhisperEngine at real-time pace (100 ms chunks) using the configured remote target (AIRTYPE_REMOTE_ENDPOINT
+    /// overrides, AIRTYPE_REMOTE_PARTIAL_SEC sets the interval), then finish(). Prints the partial timeline and the final
+    /// request. Read-only: does not touch the stored last input or the config. Run it from the repo root.
+    private static func runRemotePartialTest(wavPath: String?) -> Never {
+        setvbuf(stdout, nil, _IONBF, 0)
+        let path = wavPath ?? LastInputStore.fileURL.path
+        guard let data = FileManager.default.contents(atPath: path), let pcm = LabRecordingStore.pcmFromWav(data) else {
+            print("cannot read 16 kHz mono 16-bit wav \(path)")
+            exit(2)
+        }
+        let store = ConfigStore()
+        try? store.load()
+        RemoteWhisperSettings.configure(backend: store.config.backend, auth: store.config.webui.auth,
+                                        remoteASR: store.config.remoteASR, profiles: store.config.remoteASRProfiles)
+        let engine = RemoteWhisperEngine()
+        let seconds = Double(pcm.count) / 32_000
+        print(String(format: "wav: %@ (%.2f s), endpoint=%@ protocol=%@ model=%@, partial interval=%.1f s",
+                     path, seconds, engine.target.endpoint, engine.target.protocolKind.rawValue, engine.target.model,
+                     RemoteWhisperEngine.partialIntervalSeconds))
+        let ready = DispatchSemaphore(value: 0)
+        engine.load { state in
+            guard state == .ready else { print("remote not ready: \(state)"); exit(1) }
+            ready.signal()
+        }
+        ready.wait()
+        let startedAt = Date()
+        func at() -> String { String(format: "+%6.2fs", Date().timeIntervalSince(startedAt)) }
+        engine.onPartialEvent = { e in
+            print(String(format: "%@ partial #%d  audio=%5.2fs  wav=%7d B  latency=%5d ms  chars=%3d  %@  %@",
+                         at(), e.seq, e.audioSeconds, e.wavBytes, e.latencyMs, e.textChars, e.outcome,
+                         String(e.text.suffix(40))))
+        }
+        engine.onFinalEvent = { e in
+            print(String(format: "%@ FINAL  audio=%5.2fs  wav=%7d B  latency=%5d ms  chars=%3d  retries=%d",
+                         at(), e.audioSeconds, e.wavBytes, e.latencyMs, e.textChars, e.retries))
+        }
+        engine.startSession(language: "zh-tw") { raw in
+            print("\(at()) panel text <- \(String(TranscriptFormatter.format(raw, mode: "zh-tw").suffix(40)))")
+        }
+        let chunk = 1600 * MemoryLayout<Int16>.size
+        var offset = pcm.startIndex
+        while offset < pcm.endIndex {
+            let end = min(offset + chunk, pcm.endIndex)
+            engine.feed(pcm.subdata(in: offset..<end))
+            offset = end
+            Thread.sleep(forTimeInterval: 0.1)
+        }
+        let stopAt = Date()
+        print("\(at()) hotkey stop: finish()")
+        let done = DispatchSemaphore(value: 0)
+        engine.finish { raw in
+            let text = TranscriptFormatter.format(raw, mode: "zh-tw")
+            print(String(format: "final text (%d chars, %.2fs after stop): %@", text.count, Date().timeIntervalSince(stopAt), text))
+            done.signal()
+        }
+        done.wait()
+        exit(0)
+    }
+
     /// AirType --selftest-last-input [wav]: LastInputStore round trip under AIRTYPE_HOME (use a scratch dir), then, with a
     /// 16 kHz mono wav, the replay path: save the wav as the last input, load it back, and transcribe the loaded audio
     /// with the selected engine fed in 100 ms chunks (cancel -> startSession -> feed -> finish, as the panel button does).

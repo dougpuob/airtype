@@ -75,6 +75,12 @@ final class FloatingPanelController {
         panel.orderOut(nil)
     }
 
+    /// Remote ASR preview: the latest text takes the waveform's place in the top row. The panel size never changes.
+    /// Empty text goes back to the waveform.
+    func setSlotText(_ text: String) {
+        model.slotText = FloatingPanelModel.slotDisplayText(text)
+    }
+
     /// localapp: show the live transcript; the panel grows upward (bottom edge fixed) while resizing.
     func setPartialText(_ text: String) {
         model.partialText = text
@@ -382,6 +388,8 @@ final class FloatingPanelModel: ObservableObject {
     @Published var errorText: String?
     @Published var isTranscribing = false
     @Published var partialText = ""
+    /// Remote ASR preview text shown in the waveform slot (single line, tail visible). Empty = show the waveform.
+    @Published var slotText = ""
     /// True only while audio is being captured; drives the light that travels around the panel border.
     @Published var isRecording = false
     /// A previous recording exists (shows the "previous input" button while recording).
@@ -402,6 +410,13 @@ final class FloatingPanelModel: ObservableObject {
         } else {
             targetAppIcon = nil
         }
+    }
+
+    /// One line, newest words last. Only the tail is kept: the view cuts the head with an ellipsis to fit the slot.
+    static func slotDisplayText(_ text: String) -> String {
+        let oneLine = text.split(whereSeparator: { $0.isNewline }).joined(separator: " ")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        return String(oneLine.suffix(80))
     }
 
     static let maxTextLines = 5
@@ -488,6 +503,7 @@ final class FloatingPanelModel: ObservableObject {
         isRecording = false
         canReplayPrevious = false
         partialText = ""
+        slotText = ""
         isTranscribing = false
         transcribingDots = ""
         errorText = nil
@@ -534,8 +550,22 @@ struct FloatingPanelView: View {
                         .foregroundStyle(.white)
                         .frame(width: Self.timerSlotWidth, alignment: .leading)
 
-                    WaveformView(levels: model.levels, color: phaseColor)
-                        .frame(width: 140, height: 38)
+                    // Same 140x38 slot for both: the waveform until the first remote preview arrives, then the latest
+                    // ASR text (one line, head cut so the newest words show), also while the final request is pending.
+                    Group {
+                        if model.slotText.isEmpty {
+                            WaveformView(levels: model.levels, color: phaseColor)
+                        } else {
+                            Text(model.slotText)
+                                .font(.system(size: 13, weight: .medium))
+                                .foregroundStyle(.white)
+                                .lineLimit(1)
+                                .truncationMode(.head)
+                                .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .trailing)
+                        }
+                    }
+                    .frame(width: 140, height: 38)
+                    .clipped()
 
                     // Room for the AppKit "previous input" button (see makePanel); always reserved.
                     Color.clear.frame(width: Self.replaySlot, height: Self.replaySlot)
