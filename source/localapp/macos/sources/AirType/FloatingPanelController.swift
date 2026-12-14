@@ -36,7 +36,13 @@ final class FloatingPanelController {
         self.onMove = onMove
     }
 
+    /// Remote engine in use: after the hotkey stop the waveform is removed (its area stays empty).
+    func setRemoteEngine(_ remote: Bool) {
+        model.remoteEngine = remote
+    }
+
     func showPreparing(targetPID: pid_t? = nil) {
+        remoteAnchor = nil
         panel.setContentSize(normalSize)
         model.reset()
         model.setTargetAppIcon(pid: targetPID)
@@ -46,6 +52,7 @@ final class FloatingPanelController {
     }
 
     func showRecording(targetPID: pid_t? = nil, canReplayPrevious: Bool = false) {
+        remoteAnchor = nil
         panel.setContentSize(normalSize)
         model.reset()
         model.setTargetAppIcon(pid: targetPID)
@@ -58,6 +65,7 @@ final class FloatingPanelController {
     }
 
     func showTranscribing(targetPID: pid_t? = nil) {
+        remoteAnchor = nil
         panel.setContentSize(normalSize)
         model.reset()
         model.setTargetAppIcon(pid: targetPID)
@@ -71,14 +79,37 @@ final class FloatingPanelController {
     func hide() {
         hideReplayHint()
         textAnchorBottom = nil
+        remoteAnchor = nil
         model.stop()
         panel.orderOut(nil)
     }
 
-    /// Remote ASR preview: the latest text takes the waveform's place in the top row. The panel size never changes.
-    /// Empty text goes back to the waveform.
-    func setSlotText(_ text: String) {
-        model.slotText = FloatingPanelModel.slotDisplayText(text)
+    /// Bottom-left corner of the normal-size panel the remote preview grows from (nil = not captured yet).
+    private var remoteAnchor: NSPoint?
+
+    /// Remote ASR preview: the full text is shown under the top row, beside the target app icon; the waveform stays.
+    /// The panel widens first (up to the max width), then wraps and grows taller upward (bottom edge fixed).
+    /// Empty text returns to the normal size.
+    func setRemotePreviewText(_ text: String) {
+        let text = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        if remoteAnchor == nil || panel.frame.size == normalSize {
+            remoteAnchor = panel.frame.origin
+        }
+        let visible = screenFrame(containing: NSPoint(x: panel.frame.midX, y: panel.frame.midY))
+        let layout = RemotePreviewLayout.compute(text: text, font: textFont, baseSize: normalSize, visibleSize: visible.size)
+        model.remotePreviewText = layout.displayText
+        model.remotePreviewLineLimit = layout.lineLimit
+        let size = layout.panelSize
+        guard let anchor = remoteAnchor else { return }
+        if size == normalSize { remoteAnchor = nil }
+        guard panel.frame.size != size else { return }
+        // Left edge and bottom edge stay where the normal panel was, so growth goes right and upward.
+        var frame = NSRect(origin: anchor, size: size)
+        if frame.maxX > visible.maxX { frame.origin.x = visible.maxX - frame.width }
+        if frame.minX < visible.minX { frame.origin.x = visible.minX }
+        if frame.maxY > visible.maxY { frame.origin.y = visible.maxY - frame.height }
+        if frame.minY < visible.minY { frame.origin.y = visible.minY }
+        panel.setFrame(frame, display: true)
     }
 
     /// localapp: show the live transcript; the panel grows upward (bottom edge fixed) while resizing.
@@ -381,6 +412,73 @@ final class FloatingPanelController {
     }
 }
 
+/// Size of the floating panel for a remote ASR preview text (pure computation, also used by --selftest-panel-layout).
+/// 1. Text fits beside the icon at the normal width -> normal size.
+/// 2. Otherwise widen, one line, up to max width = min(2 x normal width, 60% of the visible screen width).
+/// 3. Otherwise max width, wrap, grow the height (one extra line per wrapped line) up to 50% of the visible screen
+///    height; past that only the tail lines are shown.
+struct RemotePreviewLayout {
+    var panelSize: NSSize
+    var lines: Int
+    var lineLimit: Int?
+    var displayText: String
+    var textWidth: CGFloat
+    var maxWidth: CGFloat
+
+    /// glowInset 4 + horizontal padding 8 on each side, plus the leading inset of the text (timer slot + spacing).
+    static let horizontalChrome: CGFloat = FloatingPanelView.glowInset * 2 + 8 * 2
+    static let textLeadingInset: CGFloat = FloatingPanelView.timerSlotWidth + 6
+    static let textTrailingInset: CGFloat = 6
+    static let widthSlack: CGFloat = 6
+    static let maxWidthFactor: CGFloat = 2
+    static let maxWidthScreenFraction: CGFloat = 0.6
+    static let maxHeightScreenFraction: CGFloat = 0.5
+    /// Height of the icon row (target app icon), which the first text line shares.
+    static let iconRowHeight: CGFloat = 28
+
+    static func textAreaWidth(panelWidth: CGFloat) -> CGFloat {
+        panelWidth - horizontalChrome - textLeadingInset - textTrailingInset
+    }
+
+    static func compute(text: String, font: NSFont, baseSize: NSSize, visibleSize: NSSize) -> RemotePreviewLayout {
+        let maxWidth = max(baseSize.width, min(baseSize.width * maxWidthFactor, visibleSize.width * maxWidthScreenFraction))
+        let baseTextWidth = textAreaWidth(panelWidth: baseSize.width)
+        guard !text.isEmpty else {
+            return RemotePreviewLayout(panelSize: baseSize, lines: 0, lineLimit: nil, displayText: "",
+                                       textWidth: baseTextWidth, maxWidth: maxWidth)
+        }
+        let oneLine = ceil((text as NSString).size(withAttributes: [.font: font]).width) + widthSlack
+        if oneLine <= baseTextWidth {
+            return RemotePreviewLayout(panelSize: baseSize, lines: 1, lineLimit: nil, displayText: text,
+                                       textWidth: baseTextWidth, maxWidth: maxWidth)
+        }
+        let neededWidth = baseSize.width + (oneLine - baseTextWidth)
+        if neededWidth <= maxWidth {
+            let width = ceil(neededWidth)
+            return RemotePreviewLayout(panelSize: NSSize(width: width, height: baseSize.height), lines: 1, lineLimit: nil,
+                                       displayText: text, textWidth: textAreaWidth(panelWidth: width), maxWidth: maxWidth)
+        }
+        let width = floor(maxWidth)
+        let textWidth = textAreaWidth(panelWidth: width)
+        let lineHeight = ceil(font.ascender - font.descender + font.leading) + 1
+        let rect = (text as NSString).boundingRect(
+            with: NSSize(width: textWidth - widthSlack, height: .greatestFiniteMagnitude),
+            options: [.usesLineFragmentOrigin, .usesFontLeading],
+            attributes: [.font: font]
+        )
+        let lines = max(1, Int(ceil(rect.height / max(1, lineHeight) - 0.05)))
+        let maxHeight = max(baseSize.height, visibleSize.height * maxHeightScreenFraction)
+        let maxLines = max(1, Int(floor((maxHeight - baseSize.height + iconRowHeight) / lineHeight)))
+        let shown = min(lines, maxLines)
+        let height = baseSize.height + CGFloat(max(0, shown - 1)) * lineHeight
+        return RemotePreviewLayout(
+            panelSize: NSSize(width: width, height: height), lines: lines,
+            lineLimit: lines > maxLines ? maxLines : nil,
+            displayText: text, textWidth: textWidth, maxWidth: maxWidth
+        )
+    }
+}
+
 final class FloatingPanelModel: ObservableObject {
     @Published var elapsedText = "00:00"
     @Published var transcribingDots = ""
@@ -388,8 +486,12 @@ final class FloatingPanelModel: ObservableObject {
     @Published var errorText: String?
     @Published var isTranscribing = false
     @Published var partialText = ""
-    /// Remote ASR preview text shown in the waveform slot (single line, tail visible). Empty = show the waveform.
-    @Published var slotText = ""
+    /// Remote ASR preview text shown under the top row, beside the target app icon. Empty = no text.
+    @Published var remotePreviewText = ""
+    /// Set only when the text is taller than the height cap: show this many tail lines.
+    @Published var remotePreviewLineLimit: Int?
+    /// The selected ASR engine is Remote.
+    @Published var remoteEngine = false
     /// True only while audio is being captured; drives the light that travels around the panel border.
     @Published var isRecording = false
     /// A previous recording exists (shows the "previous input" button while recording).
@@ -410,13 +512,6 @@ final class FloatingPanelModel: ObservableObject {
         } else {
             targetAppIcon = nil
         }
-    }
-
-    /// One line, newest words last. Only the tail is kept: the view cuts the head with an ellipsis to fit the slot.
-    static func slotDisplayText(_ text: String) -> String {
-        let oneLine = text.split(whereSeparator: { $0.isNewline }).joined(separator: " ")
-            .trimmingCharacters(in: .whitespacesAndNewlines)
-        return String(oneLine.suffix(80))
     }
 
     static let maxTextLines = 5
@@ -503,7 +598,8 @@ final class FloatingPanelModel: ObservableObject {
         isRecording = false
         canReplayPrevious = false
         partialText = ""
-        slotText = ""
+        remotePreviewText = ""
+        remotePreviewLineLimit = nil
         isTranscribing = false
         transcribingDots = ""
         errorText = nil
@@ -550,27 +646,40 @@ struct FloatingPanelView: View {
                         .foregroundStyle(.white)
                         .frame(width: Self.timerSlotWidth, alignment: .leading)
 
-                    // Same 140x38 slot for both: the waveform until the first remote preview arrives, then the latest
-                    // ASR text (one line, head cut so the newest words show), also while the final request is pending.
+                    // Always shown while recording (and while preparing). After the hotkey stop (waiting for ASR) the
+                    // waveform is removed and this 38pt-high area stays empty, so the row height does not change.
                     Group {
-                        if model.slotText.isEmpty {
-                            WaveformView(levels: model.levels, color: phaseColor)
+                        if model.isTranscribing && model.remoteEngine {
+                            Color.clear
                         } else {
-                            Text(model.slotText)
-                                .font(.system(size: 13, weight: .medium))
-                                .foregroundStyle(.white)
-                                .lineLimit(1)
-                                .truncationMode(.head)
-                                .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .trailing)
+                            WaveformView(levels: model.levels, color: phaseColor)
                         }
                     }
-                    .frame(width: 140, height: 38)
-                    .clipped()
+                    .frame(minWidth: 140, maxWidth: .infinity)
+                    .frame(height: 38)
 
                     // Room for the AppKit "previous input" button (see makePanel); always reserved.
                     Color.clear.frame(width: Self.replaySlot, height: Self.replaySlot)
                 }
-                targetAppIconView
+                // Target app icon on the left; the remote ASR preview text beside it, starting under the waveform.
+                HStack(alignment: .top, spacing: 0) {
+                    if model.remotePreviewText.isEmpty {
+                        targetAppIconView
+                    } else {
+                        targetAppIconOnly
+                    }
+                    if !model.remotePreviewText.isEmpty {
+                        Text(model.remotePreviewText)
+                            .font(.system(size: 13, weight: .medium))
+                            .foregroundStyle(.white)
+                            .lineLimit(model.remotePreviewLineLimit)
+                            .truncationMode(.head)
+                            .fixedSize(horizontal: false, vertical: true)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                            .padding(.leading, Self.timerSlotWidth + 6 - 28)
+                            .padding(.trailing, RemotePreviewLayout.textTrailingInset)
+                    }
+                }
                 if !model.partialText.isEmpty {
                     Text(FloatingPanelModel.displayText(model.partialText))
                         .font(.system(size: 13, weight: .medium))
@@ -618,6 +727,22 @@ struct FloatingPanelView: View {
 
     /// The travelling light runs while recording and while waiting for ASR.
     private var isGlowing: Bool { (model.isRecording || model.isTranscribing) && model.errorText == nil }
+
+    /// The 28x28 target app icon without the expanding leading frame, so the preview text beside it gets the rest.
+    @ViewBuilder
+    private var targetAppIconOnly: some View {
+        Group {
+            if let icon = model.targetAppIcon {
+                Image(nsImage: icon)
+                    .resizable()
+                    .interpolation(.high)
+                    .aspectRatio(contentMode: .fit)
+            } else {
+                Color.clear
+            }
+        }
+        .frame(width: 28, height: 28)
+    }
 
     /// Target app icon under the timer row. Keeps the row's height when there is no icon, so the layout is stable.
     @ViewBuilder

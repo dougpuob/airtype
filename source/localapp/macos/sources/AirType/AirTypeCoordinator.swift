@@ -417,6 +417,7 @@ final class AirTypeCoordinator: NSObject, ObservableObject, NSMenuDelegate {
         recordingState = .preparing
         statusItem?.button?.image = StatusIcon.make(recording: true)
         hotkeyMonitor?.armEscapeCancel()
+        floatingPanel?.setRemoteEngine(engine.kind.isRemote)
         floatingPanel?.showPreparing(targetPID: targetApp?.processIdentifier)
 
         let config = configStore.config
@@ -490,6 +491,7 @@ final class AirTypeCoordinator: NSObject, ObservableObject, NSMenuDelegate {
         let config = configStore.config
         let inputID = activeInputID
         recordingState = .recording
+        floatingPanel?.setRemoteEngine(engine.kind.isRemote)
         floatingPanel?.showRecording(
             targetPID: targetApp?.processIdentifier ?? NSWorkspace.shared.frontmostApplication?.processIdentifier,
             canReplayPrevious: LastInputStore.hasPrevious
@@ -548,9 +550,9 @@ final class AirTypeCoordinator: NSObject, ObservableObject, NSMenuDelegate {
         let display = TranscriptFormatter.format(raw, mode: mode)
         latestDisplayText = display
         if engine.kind.isRemote {
-            // Remote previews (whole-recording uploads every 5 s) only replace the waveform in the panel's top row;
+            // Remote previews (whole-recording uploads every 5 s) are shown under the waveform in the panel;
             // Live Typing is off for remote (liveTypingActive), so nothing is typed into the target app.
-            floatingPanel?.setSlotText(display)
+            floatingPanel?.setRemotePreviewText(display)
         } else {
             floatingPanel?.setPartialText(display)
         }
@@ -610,7 +612,7 @@ final class AirTypeCoordinator: NSObject, ObservableObject, NSMenuDelegate {
             }
             liveTyper.reset()
             // The panel text belongs to the recording that was just set aside, not to the replayed one.
-            floatingPanel?.setSlotText("")
+            floatingPanel?.setRemotePreviewText("")
             feedPreviousRecording(previousPCM)
             deliveryStartedAt = Date()
             if !archiveDirectory.isEmpty, let inputID {

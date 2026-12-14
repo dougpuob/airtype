@@ -1,4 +1,5 @@
 import Foundation
+import AppKit
 import ServiceManagement
 
 /// `AirType --selftest-wav <16kHz mono int16 wav> [zh-tw|zh-cn|en|auto-tw|auto-cn]`
@@ -36,6 +37,9 @@ enum SelfTest {
         }
         if args.contains("--selftest-dashboard") {
             runDashboardTest()
+        }
+        if args.contains("--selftest-panel-layout") {
+            runPanelLayoutTest()
         }
         if let index = args.firstIndex(of: "--selftest-remote-partial") {
             runRemotePartialTest(wavPath: index + 1 < args.count && !args[index + 1].hasPrefix("--") ? args[index + 1] : nil)
@@ -155,6 +159,33 @@ enum SelfTest {
 
     /// `AirType --selftest-config`: lists models for [localapp.remote-asr] (as Settings ▸ Fetch Models does),
     /// then rewrites config.json through the same save path as the Settings window and exits.
+    /// AirType --selftest-panel-layout: prints the floating panel size computed for remote ASR preview texts of
+    /// different lengths (short / medium / long / very long CJK), for a 1512x945 visible screen. No UI, no network.
+
+    private static func runPanelLayoutTest() -> Never {
+        let font = NSFont.systemFont(ofSize: 13, weight: NSFont.Weight.medium)
+        let base = NSSize(width: 236, height: 96)
+        let samples: [(String, String)] = [
+            ("empty", ""),
+            ("short", "今天天氣很好"),
+            ("fits-wider", "今天天氣很好，我們下午三點開會討論"),
+            ("medium", "呃，這件事情不會發生，也不應該發生，根本不需要使用sequence lock來保護。"),
+            ("long", "呃，這件事情不會發生，也不應該發生，根本不需要使用sequence lock來保護。我之前有跟你說過了，就是event這邊收完之後會發interrupt去通知user。"),
+            ("very long", String(repeating: "如果你擔心它繞回來會重新鎖定sequence，導致sequence重置，那這樣的話，ring的內容會被覆蓋。", count: 6)),
+            ("overflow", String(repeating: "如果你擔心它繞回來會重新鎖定sequence，導致sequence重置，那這樣的話，ring的內容會被覆蓋。", count: 30)),
+        ]
+        for screen in [NSSize(width: 1512, height: 945), NSSize(width: 2560, height: 1415)] {
+            print("screen visible \(Int(screen.width))x\(Int(screen.height)):")
+            for (name, text) in samples {
+                let l = RemotePreviewLayout.compute(text: text, font: font, baseSize: base, visibleSize: screen)
+                print(String(format: "  %-10s chars=%4d  panel=%4.0fx%-4.0f  lines=%2d  lineLimit=%@  textWidth=%.0f  maxWidth=%.0f",
+                             (name as NSString).utf8String!, text.count, l.panelSize.width, l.panelSize.height, l.lines,
+                             l.lineLimit.map(String.init) ?? "-", l.textWidth, l.maxWidth))
+            }
+        }
+        exit(0)
+    }
+
     /// AirType --selftest-remote-partial [wav]: feeds a 16 kHz mono wav (default: the stored last input) into the
     /// RemoteWhisperEngine at real-time pace (100 ms chunks) using the configured remote target (AIRTYPE_REMOTE_ENDPOINT
     /// overrides, AIRTYPE_REMOTE_PARTIAL_SEC sets the interval), then finish(). Prints the partial timeline and the final
