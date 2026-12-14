@@ -534,7 +534,7 @@ struct FloatingPanelView: View {
                         .foregroundStyle(.white)
                         .frame(width: Self.timerSlotWidth, alignment: .leading)
 
-                    WaveformView(levels: model.levels)
+                    WaveformView(levels: model.levels, color: phaseColor)
                         .frame(width: 140, height: 38)
 
                     // Room for the AppKit "previous input" button (see makePanel); always reserved.
@@ -566,21 +566,28 @@ struct FloatingPanelView: View {
             RoundedRectangle(cornerRadius: Self.cornerRadius, style: .continuous)
                 .stroke(
                     model.errorText == nil
-                        ? Color(red: 0.33, green: 0.91, blue: 0.60).opacity(model.isRecording ? 0.35 : 1)
+                        ? phaseColor.opacity(isGlowing ? 0.35 : 1)
                         : .red,
                     lineWidth: 1
                 )
         )
         .overlay {
-            if model.isRecording && model.errorText == nil {
-                RecordingGlowBorder(cornerRadius: Self.cornerRadius)
+            if isGlowing {
+                RecordingGlowBorder(cornerRadius: Self.cornerRadius, color: phaseColor)
                     .transition(.opacity)
             }
         }
         .animation(.easeInOut(duration: 0.25), value: model.isRecording)
+        .animation(.easeInOut(duration: 0.25), value: model.isTranscribing)
         // Room for the outer glow inside the borderless (transparent) window.
         .padding(Self.glowInset)
     }
+
+    /// Colour per phase: blue while recording (same as the menu-bar icon), green once the audio is sent to ASR.
+    private var phaseColor: Color { model.isRecording ? PanelPhaseColor.recording : PanelPhaseColor.asr }
+
+    /// The travelling light runs while recording and while waiting for ASR.
+    private var isGlowing: Bool { (model.isRecording || model.isTranscribing) && model.errorText == nil }
 
     /// Target app icon under the timer row. Keeps the row's height when there is no icon, so the layout is stable.
     @ViewBuilder
@@ -671,6 +678,12 @@ final class ReplayButtonView: NSView {
     }
 }
 
+enum PanelPhaseColor {
+    /// Same blue as the menu-bar icon while recording (AirTypeIcon.recordingBlue).
+    static let recording = Color(red: 0.34, green: 0.74, blue: 1.0)
+    static let asr = Color(red: 0.33, green: 0.91, blue: 0.60)
+}
+
 /// A light that travels around the rounded-rect border while recording: a rotating angular gradient
 /// stroked along the shape, plus a blurred copy for the soft glow. TimelineView only ticks while it is on screen.
 struct RecordingGlowBorder: View {
@@ -679,7 +692,7 @@ struct RecordingGlowBorder: View {
     var period: Double = 4.8
 
     /// Same blue as the menu-bar icon while recording (AirTypeIcon.recordingBlue).
-    private static let glowColor = Color(red: 0.34, green: 0.74, blue: 1.0)
+    var color: Color = PanelPhaseColor.recording
 
     var body: some View {
         TimelineView(.animation) { context in
@@ -687,11 +700,11 @@ struct RecordingGlowBorder: View {
             let phase = t.truncatingRemainder(dividingBy: period) / period
             let gradient = AngularGradient(
                 gradient: Gradient(stops: [
-                    .init(color: Self.glowColor.opacity(0), location: 0.0),
-                    .init(color: Self.glowColor.opacity(0), location: 0.62),
-                    .init(color: Self.glowColor.opacity(0.7), location: 0.86),
+                    .init(color: color.opacity(0), location: 0.0),
+                    .init(color: color.opacity(0), location: 0.62),
+                    .init(color: color.opacity(0.7), location: 0.86),
                     .init(color: .white, location: 0.97),
-                    .init(color: Self.glowColor.opacity(0), location: 1.0)
+                    .init(color: color.opacity(0), location: 1.0)
                 ]),
                 center: .center,
                 angle: .degrees(phase * 360)
@@ -708,6 +721,7 @@ struct RecordingGlowBorder: View {
 
 struct WaveformView: View {
     let levels: [Double]
+    var color: Color = PanelPhaseColor.asr
 
     var body: some View {
         GeometryReader { geometry in
@@ -717,7 +731,7 @@ struct WaveformView: View {
             HStack(alignment: .center, spacing: spacing) {
                 ForEach(Array(levels.enumerated()), id: \.offset) { _, level in
                     RoundedRectangle(cornerRadius: 1.5)
-                        .fill(Color(red: 0.33, green: 0.91, blue: 0.60).opacity(0.9))
+                        .fill(color.opacity(0.9))
                         .frame(width: barWidth, height: barHeight(level, maxHeight: geometry.size.height))
                 }
             }
