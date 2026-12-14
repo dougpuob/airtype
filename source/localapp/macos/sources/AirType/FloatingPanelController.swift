@@ -583,8 +583,8 @@ struct FloatingPanelView: View {
         .padding(Self.glowInset)
     }
 
-    /// Colour per phase: blue while recording (same as the menu-bar icon), green once the audio is sent to ASR.
-    private var phaseColor: Color { model.isRecording ? PanelPhaseColor.recording : PanelPhaseColor.asr }
+    /// Colour per phase: blue from the moment the panel opens and while recording (same as the menu-bar icon), green once the audio is sent to ASR.
+    private var phaseColor: Color { model.isTranscribing ? PanelPhaseColor.asr : PanelPhaseColor.recording }
 
     /// The travelling light runs while recording and while waiting for ASR.
     private var isGlowing: Bool { (model.isRecording || model.isTranscribing) && model.errorText == nil }
