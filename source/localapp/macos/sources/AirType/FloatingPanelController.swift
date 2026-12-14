@@ -482,7 +482,10 @@ struct RemotePreviewLayout {
 final class FloatingPanelModel: ObservableObject {
     @Published var elapsedText = "00:00"
     @Published var transcribingDots = ""
-    @Published var levels = Array(repeating: 0.02, count: 24)
+    /// Recent mic levels, oldest first. Kept longer than the normal panel shows (24 bars) so a wider panel can show
+    /// a longer stretch of history with the same bar size instead of stretching the bars.
+    static let levelHistoryCount = 200
+    @Published var levels = Array(repeating: 0.02, count: FloatingPanelModel.levelHistoryCount)
     @Published var errorText: String?
     @Published var isTranscribing = false
     @Published var partialText = ""
@@ -544,7 +547,7 @@ final class FloatingPanelModel: ObservableObject {
         timer?.invalidate()
         timer = nil
         elapsedText = "..."
-        levels = Array(repeating: 0.02, count: 24)
+        levels = Array(repeating: 0.02, count: Self.levelHistoryCount)
     }
 
     func transcribe() {
@@ -552,7 +555,7 @@ final class FloatingPanelModel: ObservableObject {
         isTranscribing = true
         transcribingDots = ""
         startRequestTimer()
-        levels = Array(repeating: 0.02, count: 24)
+        levels = Array(repeating: 0.02, count: Self.levelHistoryCount)
     }
 
     /// Request timer: resets to 00:00 when transcription / the ASR request starts and counts until the panel is
@@ -576,7 +579,7 @@ final class FloatingPanelModel: ObservableObject {
         timer?.invalidate()
         timer = nil
         errorText = message
-        levels = Array(repeating: 0.02, count: 24)
+        levels = Array(repeating: 0.02, count: Self.levelHistoryCount)
     }
 
     func stop() {
@@ -604,7 +607,7 @@ final class FloatingPanelModel: ObservableObject {
         transcribingDots = ""
         errorText = nil
         elapsedText = "00:00"
-        levels = Array(repeating: 0.02, count: 24)
+        levels = Array(repeating: 0.02, count: Self.levelHistoryCount)
     }
 
     func setLevel(_ level: Double) {
@@ -878,16 +881,21 @@ struct WaveformView: View {
     let levels: [Double]
     var color: Color = PanelPhaseColor.asr
 
+    /// Fixed bar size: the normal 140pt waveform holds exactly 24 bars. A wider waveform shows more (older) bars
+    /// instead of making each bar wider.
+    static let spacing: CGFloat = 2
+    static let barWidth: CGFloat = (140 - 2 * 23) / 24
+
     var body: some View {
         GeometryReader { geometry in
-            let count = max(levels.count, 1)
-            let spacing: CGFloat = 2
-            let barWidth = max(2, (geometry.size.width - spacing * CGFloat(count - 1)) / CGFloat(count))
-            HStack(alignment: .center, spacing: spacing) {
-                ForEach(Array(levels.enumerated()), id: \.offset) { _, level in
+            let pitch = Self.barWidth + Self.spacing
+            let fit = max(1, Int((geometry.size.width + Self.spacing) / pitch))
+            let shown = Array(levels.suffix(fit))
+            HStack(alignment: .center, spacing: Self.spacing) {
+                ForEach(Array(shown.enumerated()), id: \.offset) { _, level in
                     RoundedRectangle(cornerRadius: 1.5)
                         .fill(color)
-                        .frame(width: barWidth, height: barHeight(level, maxHeight: geometry.size.height))
+                        .frame(width: Self.barWidth, height: barHeight(level, maxHeight: geometry.size.height))
                 }
             }
             .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .center)
