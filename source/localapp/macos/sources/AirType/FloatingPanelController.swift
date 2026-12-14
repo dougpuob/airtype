@@ -657,7 +657,9 @@ struct FloatingPanelView: View {
                         .font(.system(size: 12, weight: .bold, design: .default))
                         .monospacedDigit()
                         .foregroundStyle(.white)
-                        .frame(width: Self.timerSlotWidth, alignment: .leading)
+                        .lineLimit(1)
+                        // Centred in the left column, on the same centre line as the app icon and name below.
+                        .frame(width: Self.timerSlotWidth, alignment: .center)
 
                     // Always shown while recording (and while preparing). After the hotkey stop (waiting for ASR) the
                     // waveform is removed and this 38pt-high area stays empty, so the row height does not change.
