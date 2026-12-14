@@ -28,6 +28,8 @@ final class FloatingPanelController {
     private var cancellables = Set<AnyCancellable>()
     /// "Previous input" button clicked (recording only); the coordinator stops the recording and replays the last one.
     var onReplayPrevious: (() -> Void)?
+    private weak var replayButton: ReplayButtonView?
+    private var replayHint: NSPanel?
 
     init(configStore: ConfigStore, onMove: @escaping (Double, Double) -> Void) {
         self.configStore = configStore
@@ -67,6 +69,7 @@ final class FloatingPanelController {
     }
 
     func hide() {
+        hideReplayHint()
         textAnchorBottom = nil
         model.stop()
         panel.orderOut(nil)
@@ -116,8 +119,8 @@ final class FloatingPanelController {
 
     /// localapp: a failed remote ASR request is being retried (attempt 1...3).
     func showRetry(_ attempt: Int) {
+        // Keeps the request timer counting (it used to show "Retry N").
         model.finalize()
-        model.elapsedText = "Retry \(attempt)"
         panel.orderFrontRegardless()
     }
 
@@ -150,6 +153,63 @@ final class FloatingPanelController {
         if panel.isVisible {
             positionPanel()
         }
+    }
+
+    /// Hover hint "Apply Previous Input Voice": a small borderless child window above the button, so it is not
+    /// clipped by the panel and does not change the panel layout. It ignores mouse events and never takes focus.
+    private func showReplayHint() {
+        guard let button = replayButton, !button.isHidden, let buttonWindow = button.window else { return }
+        let label = NSTextField(labelWithString: "Apply Previous Input Voice")
+        label.font = .systemFont(ofSize: 11, weight: .medium)
+        label.textColor = .white
+        label.sizeToFit()
+        let padX: CGFloat = 8, padY: CGFloat = 4
+        let size = NSSize(width: ceil(label.frame.width) + padX * 2, height: ceil(label.frame.height) + padY * 2)
+        let hint: NSPanel
+        if let existing = replayHint {
+            hint = existing
+        } else {
+            hint = NSPanel(
+                contentRect: NSRect(origin: .zero, size: size),
+                styleMask: [.borderless, .nonactivatingPanel],
+                backing: .buffered,
+                defer: false
+            )
+            hint.isOpaque = false
+            hint.backgroundColor = .clear
+            hint.hasShadow = true
+            hint.ignoresMouseEvents = true
+            hint.hidesOnDeactivate = false
+            hint.isReleasedWhenClosed = false
+            hint.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary]
+            hint.level = NSWindow.Level(rawValue: NSWindow.Level.statusBar.rawValue + 1)
+            let background = NSView(frame: NSRect(origin: .zero, size: size))
+            background.wantsLayer = true
+            background.layer?.backgroundColor = NSColor(calibratedWhite: 0.12, alpha: 0.96).cgColor
+            background.layer?.cornerRadius = 6
+            background.layer?.borderWidth = 1
+            background.layer?.borderColor = NSColor.white.withAlphaComponent(0.18).cgColor
+            hint.contentView = background
+            replayHint = hint
+        }
+        hint.contentView?.subviews.forEach { $0.removeFromSuperview() }
+        label.frame.origin = NSPoint(x: padX, y: padY)
+        hint.contentView?.addSubview(label)
+        hint.contentView?.frame = NSRect(origin: .zero, size: size)
+
+        let buttonRect = buttonWindow.convertToScreen(button.convert(button.bounds, to: nil))
+        var origin = NSPoint(x: buttonRect.midX - size.width / 2, y: buttonRect.maxY + 6)
+        if let screen = NSScreen.screens.first(where: { $0.frame.intersects(buttonRect) }) ?? NSScreen.main {
+            let visible = screen.visibleFrame
+            if origin.y + size.height > visible.maxY { origin.y = buttonRect.minY - size.height - 6 }
+            origin.x = min(max(origin.x, visible.minX + 2), visible.maxX - size.width - 2)
+        }
+        hint.setFrame(NSRect(origin: origin, size: size), display: true)
+        hint.orderFrontRegardless()
+    }
+
+    private func hideReplayHint() {
+        replayHint?.orderOut(nil)
     }
 
     private func makePanel() -> NSPanel {
@@ -185,15 +245,25 @@ final class FloatingPanelController {
         // Pinned to the top-right corner when the panel is resized (live text grows the panel upward).
         button.autoresizingMask = [.minXMargin, .minYMargin]
         button.isHidden = true
-        button.onClick = { [weak self] in self?.onReplayPrevious?() }
+        button.onClick = { [weak self] in
+            self?.hideReplayHint()
+            self?.onReplayPrevious?()
+        }
+        button.onHoverChange = { [weak self] hovering in
+            if hovering { self?.showReplayHint() } else { self?.hideReplayHint() }
+        }
         container.addSubview(button)
+        replayButton = button
         panel.contentView = container
         // Visible only while recording, with a previous recording available, and no error shown.
         model.$isRecording
             .combineLatest(model.$canReplayPrevious, model.$errorText)
             .map { recording, canReplay, error in recording && canReplay && error == nil }
             .removeDuplicates()
-            .sink { [weak button] visible in button?.isHidden = !visible }
+            .sink { [weak self, weak button] visible in
+                button?.isHidden = !visible
+                if !visible { self?.hideReplayHint() }
+            }
             .store(in: &cancellables)
         // Pill is always movable; drag updates saved position ratios used as insertion-point fallback.
         panel.onDrag = { [weak self] frame in
@@ -340,7 +410,10 @@ final class FloatingPanelModel: ObservableObject {
 
     private var startedAt = Date()
     private var timer: Timer?
+    /// True from the moment recording stops / the ASR request starts until the panel is reset or hidden.
+    private var countingRequest = false
 
+    /// Recording timer: recording duration.
     func start() {
         isRecording = true
         isTranscribing = false
@@ -354,6 +427,7 @@ final class FloatingPanelModel: ObservableObject {
     }
 
     func prepare() {
+        countingRequest = false
         isRecording = false
         isTranscribing = false
         transcribingDots = ""
@@ -365,19 +439,27 @@ final class FloatingPanelModel: ObservableObject {
 
     func transcribe() {
         isRecording = false
-        var dotCount = 0
         isTranscribing = true
-        transcribingDots = "..."
-        timer?.invalidate()
-        elapsedText = "Transcribing"
+        transcribingDots = ""
+        startRequestTimer()
         levels = Array(repeating: 0.02, count: 24)
-        timer = Timer.scheduledTimer(withTimeInterval: 0.35, repeats: true) { [weak self] _ in
-            dotCount = (dotCount % 3) + 1
-            self?.transcribingDots = String(repeating: ".", count: dotCount)
+    }
+
+    /// Request timer: resets to 00:00 when transcription / the ASR request starts and counts until the panel is
+    /// hidden (result delivered) or reset. Retries keep counting instead of restarting.
+    private func startRequestTimer() {
+        guard !countingRequest else { return }
+        countingRequest = true
+        startedAt = Date()
+        elapsedText = "00:00"
+        timer?.invalidate()
+        timer = Timer.scheduledTimer(withTimeInterval: 0.25, repeats: true) { [weak self] _ in
+            self?.tick()
         }
     }
 
     func showError(_ message: String) {
+        countingRequest = false
         isRecording = false
         isTranscribing = false
         transcribingDots = ""
@@ -388,6 +470,7 @@ final class FloatingPanelModel: ObservableObject {
     }
 
     func stop() {
+        countingRequest = false
         timer?.invalidate()
         timer = nil
         reset()
@@ -395,14 +478,13 @@ final class FloatingPanelModel: ObservableObject {
 
     func finalize() {
         isRecording = false
-        timer?.invalidate()
-        timer = nil
         isTranscribing = true
         transcribingDots = ""
-        elapsedText = "Finalizing"
+        startRequestTimer()
     }
 
     func reset() {
+        countingRequest = false
         isRecording = false
         canReplayPrevious = false
         partialText = ""
@@ -442,29 +524,21 @@ struct FloatingPanelView: View {
                 }
             } else {
               VStack(alignment: .leading, spacing: 2) {
+                // Same row in every state (preparing, recording, transcribing, finalizing, retry): the timer slot has a
+                // fixed width and the waveform stays in place (resting bars once recording stops), so the app icon
+                // below never moves when the recording is sent.
                 HStack(spacing: 6) {
-                    if model.isTranscribing {
-                        HStack(spacing: 0) {
-                            Text(model.elapsedText)
-                            Text(model.transcribingDots)
-                                .frame(width: 14, alignment: .leading)
-                        }
+                    Text(model.elapsedText)
                         .font(.system(size: 12, weight: .bold, design: .default))
+                        .monospacedDigit()
                         .foregroundStyle(.white)
-                        .frame(minWidth: 112)
-                    } else {
-                        Text(model.elapsedText)
-                            .font(.system(size: 12, weight: .bold, design: .default))
-                            .foregroundStyle(.white)
-                            .frame(minWidth: 42)
-                    }
+                        .frame(width: Self.timerSlotWidth, alignment: .leading)
 
-                    if !model.isTranscribing {
-                        WaveformView(levels: model.levels)
-                            .frame(width: 140, height: 38)
-                        // Room for the AppKit "previous input" button (see makePanel).
-                        Color.clear.frame(width: Self.replaySlot, height: Self.replaySlot)
-                    }
+                    WaveformView(levels: model.levels)
+                        .frame(width: 140, height: 38)
+
+                    // Room for the AppKit "previous input" button (see makePanel); always reserved.
+                    Color.clear.frame(width: Self.replaySlot, height: Self.replaySlot)
                 }
                 targetAppIconView
                 if !model.partialText.isEmpty {
@@ -532,6 +606,8 @@ struct FloatingPanelView: View {
     /// "Previous input" button: size, and its distance from the panel's right / top edge. The timer/waveform row is
     /// 38pt tall and starts glowInset + 6 (padding) + contentTopNudge from the top, so the button is centred on it.
     static let replaySlot: CGFloat = 18
+    /// Fixed width of the timer text ("00:00" or "..." while preparing).
+    static let timerSlotWidth: CGFloat = 42
     static let contentTopNudge: CGFloat = 4
     static let replayRightInset: CGFloat = glowInset + 8
     static let replayTopInset: CGFloat = glowInset + 6 + contentTopNudge + (38 - replaySlot) / 2
@@ -541,6 +617,7 @@ struct FloatingPanelView: View {
 /// Handles its own mouse events: first click works without activating AirType, and it never moves the panel.
 final class ReplayButtonView: NSView {
     var onClick: (() -> Void)?
+    var onHoverChange: ((Bool) -> Void)?
     private let imageView = NSImageView()
     private var hovering = false { didSet { updateAppearance() } }
     private var pressing = false { didSet { updateAppearance() } }
@@ -549,7 +626,8 @@ final class ReplayButtonView: NSView {
         super.init(frame: frameRect)
         wantsLayer = true
         layer?.cornerRadius = frameRect.width / 2
-        toolTip = "previous input"
+        // No NSView toolTip: it does not show on this non-key, nonactivating panel. The controller shows a custom hint.
+        setAccessibilityLabel("Apply Previous Input Voice")
         let config = NSImage.SymbolConfiguration(pointSize: 11, weight: .semibold)
         imageView.image = NSImage(systemSymbolName: "arrow.uturn.backward", accessibilityDescription: "previous input")?
             .withSymbolConfiguration(config)
@@ -574,13 +652,16 @@ final class ReplayButtonView: NSView {
     // The image view must not swallow clicks.
     override func hitTest(_ point: NSPoint) -> NSView? { !isHidden && frame.contains(point) ? self : nil }
 
-    override func mouseEntered(with event: NSEvent) { hovering = true }
-    override func mouseExited(with event: NSEvent) { hovering = false; pressing = false }
+    override func mouseEntered(with event: NSEvent) { hovering = true; onHoverChange?(true) }
+    override func mouseExited(with event: NSEvent) { hovering = false; pressing = false; onHoverChange?(false) }
     override func mouseDown(with event: NSEvent) { pressing = true }
     override func mouseUp(with event: NSEvent) {
         let inside = bounds.contains(convert(event.locationInWindow, from: nil))
         pressing = false
-        if inside { onClick?() }
+        if inside {
+            onHoverChange?(false)
+            onClick?()
+        }
     }
 
     private func updateAppearance() {
