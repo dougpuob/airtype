@@ -676,9 +676,10 @@ final class ReplayButtonView: NSView {
 struct RecordingGlowBorder: View {
     let cornerRadius: CGFloat
     /// Seconds per lap.
-    var period: Double = 2.4
+    var period: Double = 4.8
 
-    private static let green = Color(red: 0.33, green: 0.91, blue: 0.60)
+    /// Same blue as the menu-bar icon while recording (AirTypeIcon.recordingBlue).
+    private static let glowColor = Color(red: 0.34, green: 0.74, blue: 1.0)
 
     var body: some View {
         TimelineView(.animation) { context in
@@ -686,11 +687,11 @@ struct RecordingGlowBorder: View {
             let phase = t.truncatingRemainder(dividingBy: period) / period
             let gradient = AngularGradient(
                 gradient: Gradient(stops: [
-                    .init(color: Self.green.opacity(0), location: 0.0),
-                    .init(color: Self.green.opacity(0), location: 0.62),
-                    .init(color: Self.green.opacity(0.7), location: 0.86),
+                    .init(color: Self.glowColor.opacity(0), location: 0.0),
+                    .init(color: Self.glowColor.opacity(0), location: 0.62),
+                    .init(color: Self.glowColor.opacity(0.7), location: 0.86),
                     .init(color: .white, location: 0.97),
-                    .init(color: Self.green.opacity(0), location: 1.0)
+                    .init(color: Self.glowColor.opacity(0), location: 1.0)
                 ]),
                 center: .center,
                 angle: .degrees(phase * 360)
