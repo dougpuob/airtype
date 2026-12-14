@@ -396,7 +396,7 @@ struct FloatingPanelView: View {
     var body: some View {
         Group {
             if let errorText = model.errorText {
-                VStack(spacing: 4) {
+                VStack(alignment: .leading, spacing: 4) {
                     HStack(spacing: 6) {
                         Image(systemName: "exclamationmark.triangle.fill")
                         Text(errorText)
@@ -484,7 +484,8 @@ struct FloatingPanelView: View {
             }
         }
         .frame(width: 28, height: 28)
-        .frame(maxWidth: .infinity, alignment: .center)
+        // Far left, under the timer: left edge aligned with the timer text's left edge.
+        .frame(maxWidth: .infinity, alignment: .leading)
     }
 
     /// Rounded rectangle (was a 28pt capsule).
