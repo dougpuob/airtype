@@ -93,6 +93,31 @@ def claim(url: str, *, today: Optional[date] = None, now: Optional[datetime] = N
     return guid
 
 
+def release(url: str, *, today: Optional[date] = None, now: Optional[datetime] = None) -> bool:
+    """Remove ``url`` from today's list. True when an entry was removed.
+
+    A capture that failed before saving anything must not leave its UID on the
+    list, or retrying the same link would be reported as a duplicate.
+    """
+    identity = _identity(url)
+    if identity is None:
+        return False
+    guid, _source_id = identity
+    day = today or (now or datetime.now().astimezone()).date()
+    with _lock:
+        path = _path(day)
+        payload = _read(path)
+        items = payload.get("items")
+        if not isinstance(items, list):
+            return False
+        kept = [item for item in items if not (isinstance(item, dict) and str(item.get("guid") or "") == guid)]
+        if len(kept) == len(items):
+            return False
+        payload["items"] = kept
+        _write(path, payload)
+    return True
+
+
 def _identity(url: str) -> Optional[tuple[str, str]]:
     source_id = canonical_source_id(url)
     if not source_id:

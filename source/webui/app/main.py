@@ -2,7 +2,7 @@ from fastapi import FastAPI, UploadFile, File, Form, HTTPException, Request
 from fastapi.staticfiles import StaticFiles
 from fastapi.responses import FileResponse, JSONResponse, RedirectResponse, Response, StreamingResponse
 from fastapi.middleware.cors import CORSMiddleware
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 from typing import Any, Callable, Dict, Optional
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from datetime import datetime, timezone
@@ -65,12 +65,14 @@ from . import linkedin_post
 from . import web_article
 from . import usage_stats
 from . import download_history
+from . import threads_login
 from . import threads_watch
 from .ai_tags import AI_TAGS_SYSTEM_PROMPT, build_ai_tags_prompt, normalize_ai_tags
 from .note_id import canonical_source_id, note_guid_for_source
 from .post_weaver import collect_threads_chain, posts_to_markdown
 from . import instagram_weaver
 from . import facebook_post
+from . import webauthn_auth
 
 app = FastAPI(title="AirType API", description="Aircraft Cabin Configuration & Speech Recognition API")
 
@@ -108,8 +110,10 @@ IME_RECORD_TYPE = "ime"
 CONFIG_PATH = _find_config_path()
 WEBUI_DATA_DIR = read_webui_data_dir(CONFIG_PATH)
 RECORDS_DIR = os.path.join(WEBUI_DATA_DIR, "records")
+webauthn_auth.configure(WEBUI_DATA_DIR)
 THREADS_AUTH_DIR = os.path.join(WEBUI_DATA_DIR, "threads-auth")
 THREADS_STORAGE_STATE_PATH = os.path.join(THREADS_AUTH_DIR, "storage-state.json")
+threads_login_session = threads_login.ThreadsLoginSession(THREADS_AUTH_DIR, THREADS_STORAGE_STATE_PATH)
 RECORD_ID_PATTERN = re.compile(r"\d{8}-\d{6}")
 AUTH_SESSION_COOKIE = "airtype_session"
 AUTH_PASSWORD_SCHEME = "pbkdf2_sha256"
@@ -122,8 +126,13 @@ def _webui_auth_settings() -> Dict[str, Any]:
     return auth
 
 
-def _webui_auth_enabled(auth: Dict[str, Any]) -> bool:
+def _password_auth_configured(auth: Dict[str, Any]) -> bool:
     return bool(auth.get("enabled")) and bool(str(auth.get("username") or "")) and bool(str(auth.get("password") or ""))
+
+
+def _webui_auth_enabled(auth: Dict[str, Any]) -> bool:
+    # Passkey sign-in (webauthn/settings.json) also turns the login gate on.
+    return _password_auth_configured(auth) or webauthn_auth.enabled()
 
 
 def _unauthorized_response(request: Request) -> JSONResponse:
@@ -132,6 +141,8 @@ def _unauthorized_response(request: Request) -> JSONResponse:
 
 def _basic_auth_ok(authorization: str, auth: Dict[str, Any]) -> bool:
     prefix = "Basic "
+    if not _password_auth_configured(auth):
+        return False
     if not authorization.startswith(prefix):
         return False
     try:
@@ -215,10 +226,12 @@ def _auth_session_secret() -> bytes:
     return generated
 
 
-def _auth_session_signature(payload: str, auth: Dict[str, Any]) -> str:
-    credential_binding = (
-        f"{str(auth.get('username') or '')}\0{str(auth.get('password') or '')}"
-    ).encode("utf-8")
+def _auth_session_signature(payload: str, auth: Dict[str, Any], binding: Optional[str] = None) -> str:
+    # Password sessions are bound to username + password hash, so changing the
+    # password signs everyone out. Passkey sessions are bound to the key used.
+    if binding is None:
+        binding = f"{str(auth.get('username') or '')}\0{str(auth.get('password') or '')}"
+    credential_binding = binding.encode("utf-8")
     digest = hmac.new(
         _auth_session_secret(),
         payload.encode("ascii") + b"." + credential_binding,
@@ -242,10 +255,74 @@ def _create_auth_session(auth: Dict[str, Any]) -> tuple[str, int]:
     return f"{payload}.{_auth_session_signature(payload, auth)}", max_age
 
 
+def _webauthn_session_binding(user_id: str, credential_id: str) -> str:
+    return f"webauthn\0{user_id}\0{credential_id}"
+
+
+def _create_webauthn_session(auth: Dict[str, Any], user: Dict[str, Any], credential_id: str) -> tuple[str, int]:
+    session_days = max(1, min(90, int(auth.get("session_days") or 14)))
+    max_age = session_days * 24 * 60 * 60
+    user_id = str(user.get("id") or "")
+    payload = _base64url_encode(
+        json.dumps(
+            {
+                "username": str(user.get("name") or ""),
+                "expires_at": int(time.time()) + max_age,
+                "method": "webauthn",
+                "uid": user_id,
+                "cid": credential_id,
+            },
+            separators=(",", ":"),
+        ).encode("utf-8")
+    )
+    signature = _auth_session_signature(payload, auth, _webauthn_session_binding(user_id, credential_id))
+    return f"{payload}.{signature}", max_age
+
+
+def _session_payload_unverified(payload: str) -> Dict[str, Any]:
+    try:
+        session = json.loads(_base64url_decode(payload).decode("utf-8"))
+    except (TypeError, ValueError, UnicodeDecodeError, json.JSONDecodeError, binascii.Error):
+        return {}
+    return session if isinstance(session, dict) else {}
+
+
+def _webauthn_session_user(token: str, auth: Dict[str, Any]) -> Optional[Dict[str, str]]:
+    """Return {uid, cid, username} for a valid passkey session cookie."""
+    if not token or len(token) > 4096 or not webauthn_auth.enabled():
+        return None
+    payload, separator, signature = token.partition(".")
+    session = _session_payload_unverified(payload)
+    if not separator or session.get("method") != "webauthn":
+        return None
+    user_id = str(session.get("uid") or "")
+    credential_id = str(session.get("cid") or "")
+    try:
+        expected = _auth_session_signature(payload, auth, _webauthn_session_binding(user_id, credential_id))
+        if not hmac.compare_digest(signature, expected):
+            return None
+    except UnicodeEncodeError:
+        return None
+    try:
+        expires_at = int(session.get("expires_at") or 0)
+    except (TypeError, ValueError):
+        return None
+    if expires_at <= int(time.time()):
+        return None
+    # Removing a key in Settings signs out the sessions it created.
+    if not webauthn_auth.credential_exists(user_id, credential_id):
+        return None
+    return {"uid": user_id, "cid": credential_id, "username": str(session.get("username") or "")}
+
+
 def _auth_session_ok(token: str, auth: Dict[str, Any]) -> bool:
     if not token or len(token) > 4096:
         return False
     payload, separator, signature = token.partition(".")
+    if _session_payload_unverified(payload).get("method") == "webauthn":
+        return _webauthn_session_user(token, auth) is not None
+    if not _password_auth_configured(auth):
+        return False
     try:
         signature_ok = separator and hmac.compare_digest(
             signature,
@@ -305,9 +382,19 @@ def _request_has_valid_auth(request: Request, auth: Dict[str, Any]) -> bool:
     )
 
 
+WEBAUTHN_PUBLIC_PATHS = {
+    # Sign-in ceremony. Registration routes check for a session or a one-time setup code themselves.
+    "/api/auth/webauthn/login/options",
+    "/api/auth/webauthn/login/verify",
+    "/api/auth/webauthn/register/options",
+    "/api/auth/webauthn/register/verify",
+}
+
+
 def _public_auth_path(path: str) -> bool:
     return (
         path in {"/", "/api/health", "/api/auth/status", "/api/auth/login", "/favicon.svg"}
+        or path in WEBAUTHN_PUBLIC_PATHS
         or path == "/app"
         or path.startswith("/app/")
         # Token-gated download / complete for Local App (POST create still requires auth).
@@ -519,6 +606,7 @@ def startup_managed_processes() -> None:
 def shutdown_managed_processes() -> None:
     transcriber.shutdown()
     web_article.shutdown_jobs()
+    threads_login_session.shutdown()
     executor.shutdown(wait=False, cancel_futures=True)
 
 
@@ -545,6 +633,20 @@ class ArticleRequest(BaseModel):
 
 class PostImportRequest(BaseModel):
     url: str
+
+
+class ThreadsLoginClickRequest(BaseModel):
+    x: float = Field(ge=0, le=4000)
+    y: float = Field(ge=0, le=4000)
+
+
+class ThreadsLoginTypeRequest(BaseModel):
+    # Length is checked in ThreadsLoginSession.type_text so a rejected value is never echoed back.
+    text: str
+
+
+class ThreadsLoginKeyRequest(BaseModel):
+    key: str = Field(min_length=1, max_length=40)
 
 
 class WebArticleJobRequest(BaseModel):
@@ -618,12 +720,30 @@ async def health_check():
 
 def _auth_status_payload(request: Request, auth: Dict[str, Any]) -> Dict[str, Any]:
     enabled = _webui_auth_enabled(auth)
+    passkey_session = _webauthn_session_user(request.cookies.get(AUTH_SESSION_COOKIE, ""), auth)
+    webauthn_on = webauthn_auth.enabled()
+    origin = request.headers.get("origin") or _request_origin(request)
     return {
         "enabled": enabled,
         "authenticated": not enabled or _request_has_valid_auth(request, auth),
-        "username": str(auth.get("username") or ""),
+        "username": (passkey_session or {}).get("username") or str(auth.get("username") or ""),
         "session_days": max(1, min(90, int(auth.get("session_days") or 14))),
+        "method": "webauthn" if passkey_session else ("password" if enabled and _request_has_valid_auth(request, auth) else ""),
+        "password_login": _password_auth_configured(auth) and webauthn_auth.password_login_allowed(),
+        "webauthn": {
+            "enabled": webauthn_on,
+            "registered": webauthn_on and webauthn_auth.has_credentials(),
+            "origin_allowed": webauthn_on and webauthn_auth.rp_id_for_origin(origin) is not None,
+        },
     }
+
+
+def _request_origin(request: Request) -> str:
+    """Best guess of the browser origin for GET requests that carry no Origin header."""
+    forwarded_proto = request.headers.get("x-forwarded-proto", "").split(",", 1)[0].strip().lower()
+    scheme = forwarded_proto or request.url.scheme
+    host = request.headers.get("x-forwarded-host") or request.headers.get("host") or ""
+    return f"{scheme}://{host.split(',', 1)[0].strip()}" if host else ""
 
 
 def _session_cookie_secure(request: Request) -> bool:
@@ -644,6 +764,8 @@ async def login(request: Request, credentials: AuthLoginRequest):
     auth = _webui_auth_settings()
     if not _webui_auth_enabled(auth):
         return _auth_status_payload(request, auth)
+    if not _password_auth_configured(auth) or not webauthn_auth.password_login_allowed():
+        raise HTTPException(status_code=403, detail="Password sign-in is turned off. Use a passkey or security key.")
 
     username_ok = secrets.compare_digest(credentials.username, str(auth.get("username") or ""))
     password_ok = _verify_auth_password(credentials.password, str(auth.get("password") or ""))
@@ -651,15 +773,12 @@ async def login(request: Request, credentials: AuthLoginRequest):
         raise HTTPException(status_code=401, detail="Incorrect username or password")
 
     token, max_age = _create_auth_session(auth)
-    response = JSONResponse(
-        {
-            "enabled": True,
-            "authenticated": True,
-            "username": str(auth.get("username") or ""),
-            "session_days": int(auth.get("session_days") or 14),
-        },
-        headers={"Cache-Control": "no-store"},
-    )
+    # Same shape as GET /api/auth/status (includes webauthn fields), because the
+    # frontend stores this response as its auth status. The new cookie is on the
+    # response, not this request, so mark the password session explicitly.
+    payload = _auth_status_payload(request, auth)
+    payload.update({"enabled": True, "authenticated": True, "method": "password"})
+    response = JSONResponse(payload, headers={"Cache-Control": "no-store"})
     response.set_cookie(
         key=AUTH_SESSION_COOKIE,
         value=token,
@@ -680,6 +799,147 @@ async def logout():
     )
     response.delete_cookie(key=AUTH_SESSION_COOKIE, path="/", httponly=True, samesite="lax")
     return response
+
+
+class WebAuthnRegisterOptionsBody(BaseModel):
+    setup_code: str = ""
+    label: str = ""
+
+
+class WebAuthnVerifyBody(BaseModel):
+    state: str
+    credential: Dict[str, Any]
+    label: str = ""
+
+
+class WebAuthnLabelBody(BaseModel):
+    label: str
+
+
+def _webauthn_error_response(error: "webauthn_auth.WebAuthnError") -> JSONResponse:
+    return JSONResponse({"detail": error.message}, status_code=error.status_code, headers={"Cache-Control": "no-store"})
+
+
+def _browser_origin(request: Request) -> str:
+    origin = request.headers.get("origin", "").strip()
+    if not origin:
+        raise webauthn_auth.WebAuthnError(400, "Missing Origin header.")
+    return origin
+
+
+def _session_cookie_response(request: Request, payload: Dict[str, Any], token: str, max_age: int) -> JSONResponse:
+    response = JSONResponse(payload, headers={"Cache-Control": "no-store"})
+    response.set_cookie(
+        key=AUTH_SESSION_COOKIE,
+        value=token,
+        max_age=max_age,
+        path="/",
+        secure=_session_cookie_secure(request),
+        httponly=True,
+        samesite="lax",
+    )
+    return response
+
+
+@app.post("/api/auth/webauthn/register/options")
+async def webauthn_register_options(request: Request, body: WebAuthnRegisterOptionsBody):
+    auth = _webui_auth_settings()
+    try:
+        state, options = await asyncio.to_thread(
+            webauthn_auth.registration_options,
+            _browser_origin(request),
+            user_name=str(auth.get("username") or "airtype"),
+            authorized=_request_has_valid_auth(request, auth),
+            setup_code=body.setup_code,
+            label=body.label,
+        )
+    except webauthn_auth.WebAuthnError as error:
+        return _webauthn_error_response(error)
+    return JSONResponse({"state": state, "publicKey": options}, headers={"Cache-Control": "no-store"})
+
+
+@app.post("/api/auth/webauthn/register/verify")
+async def webauthn_register_verify(request: Request, body: WebAuthnVerifyBody):
+    auth = _webui_auth_settings()
+    already_signed_in = _request_has_valid_auth(request, auth)
+    try:
+        user, credential = await asyncio.to_thread(
+            webauthn_auth.registration_verify, body.state, body.credential, _browser_origin(request), body.label
+        )
+    except webauthn_auth.WebAuthnError as error:
+        return _webauthn_error_response(error)
+    append_service_log("auth", f"passkey registered label={credential.get('label')!r} rp_id={credential.get('rp_id')}")
+    payload = {"registered": True, "credential": credential}
+    if already_signed_in:
+        return JSONResponse(payload, headers={"Cache-Control": "no-store"})
+    token, max_age = _create_webauthn_session(auth, user, str(credential["id"]))
+    return _session_cookie_response(request, {**payload, "authenticated": True}, token, max_age)
+
+
+@app.post("/api/auth/webauthn/login/options")
+async def webauthn_login_options(request: Request):
+    try:
+        state, options = await asyncio.to_thread(webauthn_auth.authentication_options, _browser_origin(request))
+    except webauthn_auth.WebAuthnError as error:
+        return _webauthn_error_response(error)
+    return JSONResponse({"state": state, "publicKey": options}, headers={"Cache-Control": "no-store"})
+
+
+@app.post("/api/auth/webauthn/login/verify")
+async def webauthn_login_verify(request: Request, body: WebAuthnVerifyBody):
+    auth = _webui_auth_settings()
+    try:
+        user, credential = await asyncio.to_thread(
+            webauthn_auth.authentication_verify, body.state, body.credential, _browser_origin(request)
+        )
+    except webauthn_auth.WebAuthnError as error:
+        append_service_log("auth", f"passkey sign-in refused: {error.message}")
+        return _webauthn_error_response(error)
+    token, max_age = _create_webauthn_session(auth, user, str(credential["id"]))
+    payload = {
+        "enabled": True,
+        "authenticated": True,
+        "username": str(user.get("name") or ""),
+        "session_days": max(1, min(90, int(auth.get("session_days") or 14))),
+        "method": "webauthn",
+    }
+    return _session_cookie_response(request, payload, token, max_age)
+
+
+def _webauthn_user_id_or_404() -> str:
+    if not webauthn_auth.enabled():
+        raise HTTPException(status_code=404, detail="Passkey sign-in is turned off.")
+    user = webauthn_auth.primary_user()
+    return str(user.get("id")) if user else ""
+
+
+@app.get("/api/auth/webauthn/credentials")
+async def list_webauthn_credentials():
+    user_id = _webauthn_user_id_or_404()
+    return JSONResponse(
+        {"credentials": webauthn_auth.list_credentials(user_id) if user_id else []},
+        headers={"Cache-Control": "no-store"},
+    )
+
+
+@app.patch("/api/auth/webauthn/credentials/{credential_id}")
+async def rename_webauthn_credential(credential_id: str, body: WebAuthnLabelBody):
+    user_id = _webauthn_user_id_or_404()
+    try:
+        return {"credential": webauthn_auth.rename_credential(user_id, credential_id, body.label)}
+    except webauthn_auth.WebAuthnError as error:
+        return _webauthn_error_response(error)
+
+
+@app.delete("/api/auth/webauthn/credentials/{credential_id}")
+async def delete_webauthn_credential(credential_id: str):
+    user_id = _webauthn_user_id_or_404()
+    try:
+        webauthn_auth.delete_credential(user_id, credential_id)
+    except webauthn_auth.WebAuthnError as error:
+        return _webauthn_error_response(error)
+    append_service_log("auth", "passkey removed")
+    return {"deleted": True}
 
 
 def _elapsed_ms(started_at: float) -> int:
@@ -901,8 +1161,73 @@ def _settings_for_whisper_action(incoming: Dict[str, Any]) -> Dict[str, Any]:
     return requested
 
 
+OPENAI_ASR_STATUS_TTL_SECONDS = 8.0
+OPENAI_ASR_STATUS_TIMEOUT_SECONDS = 3.0
+_openai_asr_status_cache: Dict[str, Any] = {"key": None, "at": 0.0, "result": None}
+_openai_asr_status_lock = threading.Lock()
+
+
+def _openai_asr_status() -> Optional[Dict[str, Any]]:
+    """Top-bar ASR badge when the openai-asr backend (e.g. oMLX) is selected.
+
+    Returns None when whisper.cpp is selected (caller falls back to the managed
+    whisper-server state). Otherwise probes GET /v1/models with the llm-server's
+    key, like /api/asr-openai/test, and reports running=True when the configured
+    ASR model is listed. The probe result is cached for a few seconds because
+    the badge polls every 10s.
+    """
+    runtime = transcriber._openai_asr_runtime()
+    if not runtime:
+        return None
+    server = runtime.get("server") or {}
+    endpoint = str(server.get("endpoint") or "").strip()
+    api_key = str(server.get("api_key") or "")
+    model = str(runtime.get("model") or "")
+    base = {
+        "ok": True,
+        "mode": "openai-asr",
+        "model": model,
+        "server": str(server.get("name") or runtime.get("llm_server_name") or ""),
+        "server_args": "",
+        "pid": None,
+    }
+    if not endpoint:
+        return {**base, "running": False, "endpoint": "", "detail": "ASR llm-server has no endpoint"}
+
+    cache_key = (endpoint, model, hashlib.sha256(api_key.encode("utf-8")).hexdigest())
+    now = time.monotonic()
+    with _openai_asr_status_lock:
+        cached = _openai_asr_status_cache
+        if cached["key"] == cache_key and now - cached["at"] < OPENAI_ASR_STATUS_TTL_SECONDS:
+            return dict(cached["result"])
+
+    listed = False
+    detail = ""
+    try:
+        payload = _http_json_with_timeout(
+            "GET", ai_routes.openai_api_url(endpoint, "/models"), OPENAI_ASR_STATUS_TIMEOUT_SECONDS, None, api_key or None
+        )
+        model_ids = [
+            str(item.get("id"))
+            for item in (payload.get("data", []) if isinstance(payload, dict) else [])
+            if isinstance(item, dict) and item.get("id")
+        ]
+        listed = bool(model) and model in model_ids
+        detail = f"{model} is available" if listed else f"reachable, but {model} is not listed"
+    except Exception as error:
+        detail = " ".join(str(error).split())[:200] or type(error).__name__
+
+    result = {**base, "running": listed, "endpoint": endpoint if listed else "", "detail": detail}
+    with _openai_asr_status_lock:
+        _openai_asr_status_cache.update({"key": cache_key, "at": time.monotonic(), "result": dict(result)})
+    return result
+
+
 @app.get("/api/whisper-server/status")
 async def whisper_server_status():
+    openai_status = await asyncio.to_thread(_openai_asr_status)
+    if openai_status is not None:
+        return openai_status
     return {"ok": True, **transcriber.status()}
 
 
@@ -1993,6 +2318,21 @@ def _download_post_video_direct(
     return destination
 
 
+def _release_failed_capture(request_id: str, url: str) -> None:
+    """Take a failed request's URL back off today's capture list.
+
+    Skipped when the request was a confirmed repeat: that URL was claimed by an
+    earlier capture that may have succeeded.
+    """
+    try:
+        record = clip_requests.get(request_id) or {}
+        if record.get("duplicate") == "proceeded":
+            return
+        daily_captures.release(url)
+    except Exception as error:
+        append_service_log("webui", f"could not release failed capture: {error}")
+
+
 def _run_article_clip(request_id: str, url: str) -> None:
     try:
         with _llm_job(request_id):
@@ -2000,6 +2340,7 @@ def _run_article_clip(request_id: str, url: str) -> None:
     except Exception as error:
         if not clip_requests.is_cancelled(request_id):
             append_service_log("webui", f"article clip failed: {error}")
+            _release_failed_capture(request_id, url)
             clip_requests.update(
                 request_id,
                 status="failed",
@@ -2025,6 +2366,7 @@ def _run_post_clip(request_id: str, url: str) -> None:
     except Exception as error:
         if not clip_requests.is_cancelled(request_id):
             append_service_log("webui", f"post clip failed: {error}")
+            _release_failed_capture(request_id, url)
             clip_requests.update(
                 request_id,
                 status="failed",
@@ -2627,6 +2969,56 @@ async def create_note_media(request: NoteMediaRequest):
         download_max_mb=int(web_to_markdown.get("download_max_mb") or 20),
         create_album=bool(immich.get("create_album")),
     )
+
+
+async def _threads_login_call(action: Callable[[], Dict[str, Any]], conflict_status: int = 409) -> Dict[str, Any]:
+    """Run one login-browser action. Errors never include typed text or cookies."""
+    try:
+        return await asyncio.to_thread(action)
+    except ValueError as error:
+        raise HTTPException(status_code=400, detail=str(error)) from error
+    except RuntimeError as error:
+        raise HTTPException(status_code=conflict_status, detail=str(error)) from error
+
+
+@app.get("/api/threads-login/status")
+async def threads_login_status():
+    return await asyncio.to_thread(threads_login_session.status)
+
+
+@app.post("/api/threads-login/start")
+async def threads_login_start():
+    return await _threads_login_call(threads_login_session.start, conflict_status=422)
+
+
+@app.get("/api/threads-login/screenshot")
+async def threads_login_screenshot():
+    return await _threads_login_call(threads_login_session.screenshot)
+
+
+@app.post("/api/threads-login/click")
+async def threads_login_click(request: ThreadsLoginClickRequest):
+    return await _threads_login_call(lambda: threads_login_session.click(request.x, request.y))
+
+
+@app.post("/api/threads-login/type")
+async def threads_login_type(request: ThreadsLoginTypeRequest):
+    return await _threads_login_call(lambda: threads_login_session.type_text(request.text))
+
+
+@app.post("/api/threads-login/key")
+async def threads_login_key(request: ThreadsLoginKeyRequest):
+    return await _threads_login_call(lambda: threads_login_session.press_key(request.key.strip()))
+
+
+@app.post("/api/threads-login/save")
+async def threads_login_save():
+    return await _threads_login_call(threads_login_session.save)
+
+
+@app.post("/api/threads-login/stop")
+async def threads_login_stop():
+    return await _threads_login_call(threads_login_session.stop)
 
 
 @app.post("/api/post-weaver/threads-chain")

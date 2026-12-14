@@ -56,6 +56,7 @@ export default function App() {
         <Route path="/capture-post" element={<Navigate to="/v-to-text" replace />} />
         <Route path="/watch" element={<WatchPage />} />
         <Route path="/history" element={<HistoryPage />} />
+        <Route path="/threads-login" element={<Navigate to="/settings?tab=service-logins&service=threads" replace />} />
         <Route path="/settings" element={<SettingsPage />} />
         <Route path="*" element={<Navigate to="/" replace />} />
       </Routes>

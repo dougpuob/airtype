@@ -6,6 +6,13 @@ export type AuthStatus = {
   authenticated: boolean;
   username?: string;
   session_days?: number;
+  method?: "webauthn" | "password" | "";
+  password_login?: boolean;
+  webauthn?: {
+    enabled: boolean;
+    registered: boolean;
+    origin_allowed: boolean;
+  };
 };
 
 export function useAuthStatusQuery() {
