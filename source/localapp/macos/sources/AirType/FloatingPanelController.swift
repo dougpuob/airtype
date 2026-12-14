@@ -566,7 +566,7 @@ struct FloatingPanelView: View {
             RoundedRectangle(cornerRadius: Self.cornerRadius, style: .continuous)
                 .stroke(
                     model.errorText == nil
-                        ? phaseColor.opacity(isGlowing ? 0.35 : 1)
+                        ? phaseColor.opacity(isGlowing ? 0.6 : 1)
                         : .red,
                     lineWidth: 1
                 )
@@ -679,8 +679,8 @@ final class ReplayButtonView: NSView {
 }
 
 enum PanelPhaseColor {
-    /// Same blue as the menu-bar icon while recording (AirTypeIcon.recordingBlue).
-    static let recording = Color(red: 0.34, green: 0.74, blue: 1.0)
+    /// Recording blue: a deeper shade of the menu-bar icon blue (AirTypeIcon.recordingBlue), per Douglas 2026-12-14.
+    static let recording = Color(red: 0.16, green: 0.47, blue: 0.96)
     static let asr = Color(red: 0.33, green: 0.91, blue: 0.60)
 }
 
