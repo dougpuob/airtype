@@ -638,7 +638,8 @@ final class AirTypeCoordinator: NSObject, ObservableObject, NSMenuDelegate {
                 llmUsed: llmUsed,
                 result: result,
                 startedAt: startedAt,
-                inputID: inputID
+                inputID: inputID,
+                targetApp: targetApp
             )
         }
         if liveTypingActive, targetIsFrontmost, AXIsProcessTrusted() {
@@ -698,7 +699,8 @@ final class AirTypeCoordinator: NSObject, ObservableObject, NSMenuDelegate {
         llmUsed: Bool,
         result: String,
         startedAt: Date?,
-        inputID: Int?
+        inputID: Int?,
+        targetApp: RunningAppIdentity?
     ) {
         let kind = engine.kind
         let llm = polishServer()
@@ -728,7 +730,9 @@ final class AirTypeCoordinator: NSObject, ObservableObject, NSMenuDelegate {
             durationMs: durationMs,
             audioPCM: audioPCM,
             audioDirectory: configStore.config.recording.voiceAudioDirectory,
-            recordedAt: startedAt ?? Date()
+            recordedAt: startedAt ?? Date(),
+            appName: targetApp?.localizedName,
+            appBundleID: targetApp?.bundleIdentifier
         )
     }
 

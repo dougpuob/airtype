@@ -34,6 +34,9 @@ enum SelfTest {
         if args.contains("--selftest-config") {
             runConfigTest()
         }
+        if args.contains("--selftest-dashboard") {
+            runDashboardTest()
+        }
         if let index = args.firstIndex(of: "--selftest-lab-save"), index + 1 < args.count {
             runLabSaveTest(paths: Array(args[(index + 1)...]))
             return true
@@ -146,6 +149,53 @@ enum SelfTest {
 
     /// `AirType --selftest-config`: lists models for [localapp.remote-asr] (as Settings ▸ Fetch Models does),
     /// then rewrites config.json through the same save path as the Settings window and exits.
+    /// AirType --selftest-dashboard: WordCounter cases, then opens history.sqlite under AIRTYPE_HOME (point it at a COPY),
+    /// which runs the schema migration + word_count backfill, and prints the Dashboard aggregates with timing.
+    private static func runDashboardTest() -> Never {
+        let cases: [(String, Int)] = [
+            ("", 0),
+            ("今天天氣很好。", 6),
+            ("Hello, world!", 2),
+            ("我用 Swift 寫 app", 5),
+            ("don't stop-gap 2026", 3),
+            ("こんにちは 世界", 7),
+            ("  ，。！？  ", 0)
+        ]
+        var failed = 0
+        for (text, expected) in cases {
+            let got = WordCounter.count(text)
+            if got != expected {
+                failed += 1
+                print("FAIL WordCounter(\(text)) = \(got), expected \(expected)")
+            }
+        }
+        print("WordCounter: \(cases.count - failed)/\(cases.count) ok")
+        print("db: \(AirTypeHome.historyDB.path)")
+        let store = HistoryStore.shared
+        if CommandLine.arguments.contains("--insert-sample") {
+            // Writes one row through the real insert path (only use with AIRTYPE_HOME pointing at a copy).
+            store.recordVoiceAsync(
+                asrText: "selftest 測試 sample", llmText: nil, asrBackend: "local", asrEngine: "selftest",
+                asrModel: "selftest", asrEndpoint: nil, llmEnabled: false, llmModel: nil, llmEndpoint: nil,
+                result: "COMPLETE", durationMs: 2000, appName: "SelfTestApp", appBundleID: "com.apple.TextEdit"
+            )
+        }
+        for run in 1...2 {
+            let s = store.dashboardStats()
+            print(String(format: "run %d: %.1f ms", run, s.queryMs))
+            if run == 2 {
+                print("words total=\(s.wordsTotal) today=\(s.wordsToday) week=\(s.wordsWeek) month=\(s.wordsMonth)")
+                print("dictations total=\(s.dictationsTotal) week=\(s.dictationsWeek)")
+                print("pace wpm=\(s.wordsPerMinute.map { String(format: "%.1f", $0) } ?? "nil") (words=\(s.pacedWords) ms=\(s.pacedDurationMs))")
+                print(String(format: "time saved total=%.0fs week=%.0fs", s.timeSavedSecondsTotal, s.timeSavedSecondsWeek))
+                print("streak current=\(s.currentStreak) longest=\(s.longestStreak) activeDays=\(s.days.count)")
+                print("apps=\(s.apps.count): " + s.apps.prefix(6).map { "\($0.name.isEmpty ? "Unknown" : $0.name)=\($0.words)" }.joined(separator: ", "))
+                print("recent=\(s.recent.count): " + s.recent.map { "\($0.createdAt) \($0.appName ?? "-") \($0.words)w \($0.durationMs ?? -1)ms" }.joined(separator: " | "))
+            }
+        }
+        exit(failed == 0 ? 0 : 1)
+    }
+
     private static func runConfigTest() -> Never {
         let store = ConfigStore()
         do { try store.load() } catch { print("load failed: \(error)"); exit(1) }

@@ -112,7 +112,16 @@ final class HistoryStore {
         CREATE INDEX IF NOT EXISTS idx_obs_created ON obsidian_imports(created_at DESC);
         """)
         addColumnIfMissing(table: "voice_inputs", column: "audio_path", definition: "TEXT")
+        // Dashboard: which app received the dictation, and how many words the delivered text has.
+        addColumnIfMissing(table: "voice_inputs", column: "app_name", definition: "TEXT")
+        addColumnIfMissing(table: "voice_inputs", column: "app_bundle_id", definition: "TEXT")
+        addColumnIfMissing(table: "voice_inputs", column: "word_count", definition: "INTEGER")
+        // Covering index for the Dashboard aggregates (result + time range, summing words / duration).
+        exec("CREATE INDEX IF NOT EXISTS idx_voice_dashboard ON voice_inputs(result, created_at, word_count, duration_ms)")
         openSchemaTail()
+        queue.async { [weak self] in
+            self?.backfillWordCounts()
+        }
     }
 
     /// `CREATE TABLE IF NOT EXISTS` does not add columns to a database created before this build.
@@ -175,7 +184,9 @@ final class HistoryStore {
         durationMs: Int?,
         audioPCM: Data? = nil,
         audioDirectory: String = "",
-        recordedAt: Date = Date()
+        recordedAt: Date = Date(),
+        appName: String? = nil,
+        appBundleID: String? = nil
     ) {
         queue.async { [weak self] in
             let audioPath = Self.archiveVoiceAudio(
@@ -197,7 +208,9 @@ final class HistoryStore {
                 result: result,
                 durationMs: durationMs,
                 audioPath: audioPath,
-                createdAt: recordedAt
+                createdAt: recordedAt,
+                appName: appName,
+                appBundleID: appBundleID
             )
         }
     }
@@ -230,14 +243,17 @@ final class HistoryStore {
         result: String,
         durationMs: Int?,
         audioPath: String?,
-        createdAt: Date
+        createdAt: Date,
+        appName: String?,
+        appBundleID: String?
     ) {
         guard let db else { return }
         let sql = """
         INSERT INTO voice_inputs
         (created_at, asr_text, llm_text, asr_backend, asr_engine, asr_model, asr_endpoint,
-         llm_enabled, llm_model, llm_endpoint, result, duration_ms, audio_path)
-        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?);
+         llm_enabled, llm_model, llm_endpoint, result, duration_ms, audio_path,
+         app_name, app_bundle_id, word_count)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?);
         """
         var stmt: OpaquePointer?
         guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK, let stmt else { return }
@@ -259,6 +275,10 @@ final class HistoryStore {
             sqlite3_bind_null(stmt, 12)
         }
         bindText(stmt, 13, audioPath)
+        bindText(stmt, 14, appName)
+        bindText(stmt, 15, appBundleID)
+        // Words of the text that was delivered: the LLM-polished text when polish ran, else the ASR text.
+        sqlite3_bind_int(stmt, 16, Int32(clamping: WordCounter.count(llmText ?? asrText)))
         if sqlite3_step(stmt) != SQLITE_DONE {
             Logger.shared.log("HistoryStore: voice insert failed")
         }
@@ -354,6 +374,181 @@ final class HistoryStore {
                 total: Int(sqlite3_column_int(stmt, 6))
             )
         }
+    }
+
+    // MARK: - Dashboard
+
+    /// Fills word_count for rows written before the column existed (or by an older AirType build that does not set it).
+    /// Runs on 'queue'. Only rows with word_count IS NULL are touched, in batches, so it is a no-op once caught up.
+    private func backfillWordCounts() {
+        guard let db else { return }
+        let select = "SELECT id, asr_text, llm_text FROM voice_inputs WHERE word_count IS NULL LIMIT 500"
+        let update = "UPDATE voice_inputs SET word_count = ? WHERE id = ?"
+        var total = 0
+        while true {
+            var batch: [(Int64, Int)] = []
+            var stmt: OpaquePointer?
+            guard sqlite3_prepare_v2(db, select, -1, &stmt, nil) == SQLITE_OK, let stmt else { return }
+            while sqlite3_step(stmt) == SQLITE_ROW {
+                let asr = text(stmt, 1) ?? ""
+                let llm = text(stmt, 2)
+                let final = (llm?.isEmpty == false) ? llm! : asr
+                batch.append((sqlite3_column_int64(stmt, 0), WordCounter.count(final)))
+            }
+            sqlite3_finalize(stmt)
+            guard !batch.isEmpty else { break }
+            var up: OpaquePointer?
+            guard sqlite3_prepare_v2(db, update, -1, &up, nil) == SQLITE_OK, let up else { return }
+            exec("BEGIN")
+            for (id, words) in batch {
+                sqlite3_reset(up)
+                sqlite3_bind_int(up, 1, Int32(clamping: words))
+                sqlite3_bind_int64(up, 2, id)
+                _ = sqlite3_step(up)
+            }
+            exec("COMMIT")
+            sqlite3_finalize(up)
+            total += batch.count
+            if batch.count < 500 { break }
+        }
+        if total > 0 {
+            Logger.shared.log("HistoryStore: backfilled word_count for \(total) voice rows")
+        }
+    }
+
+    /// Dashboard numbers, computed on the history queue; 'completion' runs on the main queue.
+    func dashboardStatsAsync(now: Date = Date(), completion: @escaping (DashboardStats) -> Void) {
+        queue.async { [weak self] in
+            let stats = self?.computeDashboardStats(now: now) ?? DashboardStats()
+            DispatchQueue.main.async { completion(stats) }
+        }
+    }
+
+    /// Synchronous variant (self-test).
+    func dashboardStats(now: Date = Date()) -> DashboardStats {
+        queue.sync { computeDashboardStats(now: now) }
+    }
+
+    /// All numbers come from SQL aggregates (GROUP BY / SUM); only per-app and per-day summary rows are read back.
+    /// Words / pace / time saved / streaks count successful (result = 'COMPLETE') dictations only.
+    private func computeDashboardStats(now: Date) -> DashboardStats {
+        let started = Date()
+        backfillWordCounts()
+        guard let db else { return DashboardStats() }
+        var stats = DashboardStats()
+        let calendar = Calendar.current
+        let today = calendar.startOfDay(for: now)
+        let week = calendar.dateInterval(of: .weekOfYear, for: now)?.start ?? today
+        let month = calendar.dateInterval(of: .month, for: now)?.start ?? today
+        let bounds = [today, week, month].map { iso.string(from: $0) }
+        let secondsPerWord = 60.0 / DashboardStats.typingWPM
+
+        let totalsSQL = """
+        SELECT
+          COALESCE(SUM(word_count), 0),
+          COALESCE(SUM(CASE WHEN created_at >= ?1 THEN word_count END), 0),
+          COALESCE(SUM(CASE WHEN created_at >= ?2 THEN word_count END), 0),
+          COALESCE(SUM(CASE WHEN created_at >= ?3 THEN word_count END), 0),
+          COUNT(*),
+          COALESCE(SUM(CASE WHEN created_at >= ?2 THEN 1 ELSE 0 END), 0),
+          COALESCE(SUM(CASE WHEN word_count > 0 AND duration_ms > 0 THEN word_count END), 0),
+          COALESCE(SUM(CASE WHEN word_count > 0 AND duration_ms > 0 THEN duration_ms END), 0),
+          COALESCE(SUM(MAX(0.0, IFNULL(word_count, 0) * \(secondsPerWord) - IFNULL(duration_ms, 0) / 1000.0)), 0),
+          COALESCE(SUM(CASE WHEN created_at >= ?2
+            THEN MAX(0.0, IFNULL(word_count, 0) * \(secondsPerWord) - IFNULL(duration_ms, 0) / 1000.0) END), 0)
+        FROM voice_inputs
+        WHERE result = 'COMPLETE'
+        """
+        var stmt: OpaquePointer?
+        if sqlite3_prepare_v2(db, totalsSQL, -1, &stmt, nil) == SQLITE_OK, let s = stmt {
+            for (i, b) in bounds.enumerated() { bindText(s, Int32(i + 1), b) }
+            if sqlite3_step(s) == SQLITE_ROW {
+                stats.wordsTotal = Int(sqlite3_column_int64(s, 0))
+                stats.wordsToday = Int(sqlite3_column_int64(s, 1))
+                stats.wordsWeek = Int(sqlite3_column_int64(s, 2))
+                stats.wordsMonth = Int(sqlite3_column_int64(s, 3))
+                stats.dictationsTotal = Int(sqlite3_column_int64(s, 4))
+                stats.dictationsWeek = Int(sqlite3_column_int64(s, 5))
+                stats.pacedWords = Int(sqlite3_column_int64(s, 6))
+                stats.pacedDurationMs = Int(sqlite3_column_int64(s, 7))
+                stats.timeSavedSecondsTotal = sqlite3_column_double(s, 8)
+                stats.timeSavedSecondsWeek = sqlite3_column_double(s, 9)
+            }
+        }
+        sqlite3_finalize(stmt)
+        stmt = nil
+
+        let appsSQL = """
+        SELECT COALESCE(TRIM(app_name), '') AS app, MAX(app_bundle_id), COALESCE(SUM(word_count), 0) AS words, COUNT(*)
+        FROM voice_inputs
+        WHERE result = 'COMPLETE'
+        GROUP BY app
+        ORDER BY words DESC, COUNT(*) DESC
+        """
+        if sqlite3_prepare_v2(db, appsSQL, -1, &stmt, nil) == SQLITE_OK, let s = stmt {
+            while sqlite3_step(s) == SQLITE_ROW {
+                stats.apps.append(DashboardAppUsage(
+                    name: text(s, 0) ?? "",
+                    bundleID: text(s, 1),
+                    words: Int(sqlite3_column_int64(s, 2)),
+                    dictations: Int(sqlite3_column_int64(s, 3))
+                ))
+            }
+        }
+        sqlite3_finalize(stmt)
+        stmt = nil
+
+        // Local calendar days ('localtime' = this process's time zone, same as Calendar.current).
+        let daysSQL = """
+        SELECT date(created_at, 'localtime') AS d, COALESCE(SUM(word_count), 0), COUNT(*)
+        FROM voice_inputs
+        WHERE result = 'COMPLETE'
+        GROUP BY d
+        ORDER BY d
+        """
+        let dayFormatter = DateFormatter()
+        dayFormatter.calendar = calendar
+        dayFormatter.timeZone = calendar.timeZone
+        dayFormatter.locale = Locale(identifier: "en_US_POSIX")
+        dayFormatter.dateFormat = "yyyy-MM-dd"
+        if sqlite3_prepare_v2(db, daysSQL, -1, &stmt, nil) == SQLITE_OK, let s = stmt {
+            while sqlite3_step(s) == SQLITE_ROW {
+                guard let key = text(s, 0), let day = dayFormatter.date(from: key) else { continue }
+                stats.days.append(DashboardDay(
+                    day: calendar.startOfDay(for: day),
+                    words: Int(sqlite3_column_int64(s, 1)),
+                    dictations: Int(sqlite3_column_int64(s, 2))
+                ))
+            }
+        }
+        sqlite3_finalize(stmt)
+        stmt = nil
+
+        let recentSQL = """
+        SELECT created_at, app_name, duration_ms, IFNULL(word_count, 0),
+               substr(CASE WHEN IFNULL(llm_text, '') <> '' THEN llm_text ELSE asr_text END, 1, 160), result
+        FROM voice_inputs
+        WHERE result <> 'SKIPPED'
+        ORDER BY created_at DESC
+        LIMIT \(DashboardStats.recentLimit)
+        """
+        if sqlite3_prepare_v2(db, recentSQL, -1, &stmt, nil) == SQLITE_OK, let s = stmt {
+            while sqlite3_step(s) == SQLITE_ROW {
+                stats.recent.append(DashboardRecent(
+                    createdAt: date(from: text(s, 0)) ?? Date(),
+                    appName: text(s, 1),
+                    durationMs: sqlite3_column_type(s, 2) == SQLITE_NULL ? nil : Int(sqlite3_column_int64(s, 2)),
+                    words: Int(sqlite3_column_int64(s, 3)),
+                    text: text(s, 4) ?? "",
+                    result: text(s, 5) ?? ""
+                ))
+            }
+        }
+        sqlite3_finalize(stmt)
+
+        stats.computeStreaks(today: today, calendar: calendar)
+        stats.queryMs = Date().timeIntervalSince(started) * 1000
+        return stats
     }
 
     // MARK: - Obsidian
@@ -537,5 +732,125 @@ final class HistoryStore {
     private func date(from value: String?) -> Date? {
         guard let value else { return nil }
         return iso.date(from: value)
+    }
+}
+
+
+// MARK: - Dashboard model
+
+struct DashboardAppUsage: Equatable {
+    /// Empty = recorded before app tracking existed (shown as "Unknown").
+    var name: String
+    var bundleID: String?
+    var words: Int
+    var dictations: Int
+}
+
+struct DashboardDay: Equatable {
+    var day: Date
+    var words: Int
+    var dictations: Int
+}
+
+struct DashboardRecent: Equatable {
+    var createdAt: Date
+    var appName: String?
+    var durationMs: Int?
+    var words: Int
+    var text: String
+    var result: String
+}
+
+struct DashboardStats: Equatable {
+    static let typingWPM = 40.0
+    static let recentLimit = 6
+
+    var wordsTotal = 0
+    var wordsToday = 0
+    var wordsWeek = 0
+    var wordsMonth = 0
+    var dictationsTotal = 0
+    var dictationsWeek = 0
+    /// Words / duration of rows that have both (pace).
+    var pacedWords = 0
+    var pacedDurationMs = 0
+    var timeSavedSecondsTotal = 0.0
+    var timeSavedSecondsWeek = 0.0
+    var apps: [DashboardAppUsage] = []
+    /// Days with at least one completed dictation, ascending.
+    var days: [DashboardDay] = []
+    var recent: [DashboardRecent] = []
+    var currentStreak = 0
+    var longestStreak = 0
+    var queryMs = 0.0
+
+    var wordsPerMinute: Double? {
+        guard pacedDurationMs > 0 else { return nil }
+        return Double(pacedWords) * 60_000 / Double(pacedDurationMs)
+    }
+
+    /// Current streak: consecutive days ending today (or yesterday, so the streak is not "lost" before today's first dictation).
+    mutating func computeStreaks(today: Date, calendar: Calendar) {
+        var longest = 0
+        var run = 0
+        var previous: Date?
+        for entry in days {
+            if let previous, let next = calendar.date(byAdding: .day, value: 1, to: previous),
+               calendar.isDate(next, inSameDayAs: entry.day) {
+                run += 1
+            } else {
+                run = 1
+            }
+            longest = max(longest, run)
+            previous = entry.day
+        }
+        longestStreak = longest
+        guard let last = days.last?.day else { currentStreak = 0; return }
+        let yesterday = calendar.date(byAdding: .day, value: -1, to: today) ?? today
+        if calendar.isDate(last, inSameDayAs: today) || calendar.isDate(last, inSameDayAs: yesterday) {
+            currentStreak = run
+        } else {
+            currentStreak = 0
+        }
+    }
+}
+
+/// Dictation word count: each CJK character (Han / kana / Hangul) is one word; a run of other letters or digits
+/// (Latin words, numbers; inner ' or - allowed) is one word. Whitespace and punctuation are not counted.
+/// Mixed text = CJK characters + Latin words, e.g. "我用 Swift 寫 app" = 我 用 寫 + Swift app = 5.
+enum WordCounter {
+    static func count(_ text: String) -> Int {
+        var words = 0
+        var inWord = false
+        for scalar in text.unicodeScalars {
+            if isCJK(scalar) {
+                words += 1
+                inWord = false
+            } else if CharacterSet.alphanumerics.contains(scalar) {
+                if !inWord {
+                    words += 1
+                    inWord = true
+                }
+            } else if inWord, scalar == "'" || scalar == "\u{2019}" || scalar == "-" {
+                continue
+            } else {
+                inWord = false
+            }
+        }
+        return words
+    }
+
+    static func isCJK(_ scalar: Unicode.Scalar) -> Bool {
+        switch scalar.value {
+        case 0x3040...0x30FF,   // Hiragana, Katakana
+             0x3400...0x4DBF,   // CJK Ext A
+             0x4E00...0x9FFF,   // CJK Unified
+             0xAC00...0xD7AF,   // Hangul syllables
+             0xF900...0xFAFF,   // CJK Compatibility
+             0x20000...0x2FA1F: // CJK Ext B+
+            return true
+        default:
+            return false
+        }
     }
 }

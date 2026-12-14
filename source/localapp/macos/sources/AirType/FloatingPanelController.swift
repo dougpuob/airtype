@@ -5,10 +5,12 @@ import SwiftUI
 @MainActor
 final class FloatingPanelController {
     // Tall enough that a quiet mic still draws a readable wave (the meter is only ~18pt in the old pill).
-    private let normalSize = NSSize(width: 220, height: 56)
-    private let errorSize = NSSize(width: 300, height: 56)
+    // Each size includes FloatingPanelView.glowInset on every side (room for the recording glow), so the visible
+    // rounded rectangle keeps the previous 220x56 / 300x56 / 380x90 dimensions.
+    private let normalSize = NSSize(width: 228, height: 64)
+    private let errorSize = NSSize(width: 308, height: 64)
     // localapp: wider panel that shows the streaming (partial) transcript under the timer row.
-    private let textSize = NSSize(width: 380, height: 90)
+    private let textSize = NSSize(width: 388, height: 98)
     // Overlay text: up to `FloatingPanelModel.maxTextLines` lines. Past two lines the panel grows
     // upward (its bottom edge stays where the two-line panel ended) so the newest text stays visible.
     private let textFont = NSFont.systemFont(ofSize: 13, weight: .medium)
@@ -274,6 +276,8 @@ final class FloatingPanelModel: ObservableObject {
     @Published var errorText: String?
     @Published var isTranscribing = false
     @Published var partialText = ""
+    /// True only while audio is being captured; drives the light that travels around the panel border.
+    @Published var isRecording = false
 
     static let maxTextLines = 5
     /// Tail of the transcript shown in the overlay (head-truncated past `maxTextLines`).
@@ -283,6 +287,7 @@ final class FloatingPanelModel: ObservableObject {
     private var timer: Timer?
 
     func start() {
+        isRecording = true
         isTranscribing = false
         transcribingDots = ""
         startedAt = Date()
@@ -294,6 +299,7 @@ final class FloatingPanelModel: ObservableObject {
     }
 
     func prepare() {
+        isRecording = false
         isTranscribing = false
         transcribingDots = ""
         timer?.invalidate()
@@ -303,6 +309,7 @@ final class FloatingPanelModel: ObservableObject {
     }
 
     func transcribe() {
+        isRecording = false
         var dotCount = 0
         isTranscribing = true
         transcribingDots = "..."
@@ -316,6 +323,7 @@ final class FloatingPanelModel: ObservableObject {
     }
 
     func showError(_ message: String) {
+        isRecording = false
         isTranscribing = false
         transcribingDots = ""
         timer?.invalidate()
@@ -331,6 +339,7 @@ final class FloatingPanelModel: ObservableObject {
     }
 
     func finalize() {
+        isRecording = false
         timer?.invalidate()
         timer = nil
         isTranscribing = true
@@ -339,6 +348,7 @@ final class FloatingPanelModel: ObservableObject {
     }
 
     func reset() {
+        isRecording = false
         partialText = ""
         isTranscribing = false
         transcribingDots = ""
@@ -411,18 +421,65 @@ struct FloatingPanelView: View {
         .padding(.vertical, 6)
         .frame(maxWidth: .infinity, maxHeight: .infinity)
         .background(
-            RoundedRectangle(cornerRadius: 28)
+            RoundedRectangle(cornerRadius: Self.cornerRadius, style: .continuous)
                 .fill(Color(red: 0.09, green: 0.11, blue: 0.13))
         )
         .overlay(
-            RoundedRectangle(cornerRadius: 28)
+            RoundedRectangle(cornerRadius: Self.cornerRadius, style: .continuous)
                 .stroke(
                     model.errorText == nil
-                        ? Color(red: 0.33, green: 0.91, blue: 0.60)
+                        ? Color(red: 0.33, green: 0.91, blue: 0.60).opacity(model.isRecording ? 0.35 : 1)
                         : .red,
                     lineWidth: 1
                 )
         )
+        .overlay {
+            if model.isRecording && model.errorText == nil {
+                RecordingGlowBorder(cornerRadius: Self.cornerRadius)
+                    .transition(.opacity)
+            }
+        }
+        .animation(.easeInOut(duration: 0.25), value: model.isRecording)
+        // Room for the outer glow inside the borderless (transparent) window.
+        .padding(Self.glowInset)
+    }
+
+    /// Rounded rectangle (was a 28pt capsule).
+    static let cornerRadius: CGFloat = 12
+    static let glowInset: CGFloat = 4
+}
+
+/// A light that travels around the rounded-rect border while recording: a rotating angular gradient
+/// stroked along the shape, plus a blurred copy for the soft glow. TimelineView only ticks while it is on screen.
+struct RecordingGlowBorder: View {
+    let cornerRadius: CGFloat
+    /// Seconds per lap.
+    var period: Double = 2.4
+
+    private static let green = Color(red: 0.33, green: 0.91, blue: 0.60)
+
+    var body: some View {
+        TimelineView(.animation) { context in
+            let t = context.date.timeIntervalSinceReferenceDate
+            let phase = t.truncatingRemainder(dividingBy: period) / period
+            let gradient = AngularGradient(
+                gradient: Gradient(stops: [
+                    .init(color: Self.green.opacity(0), location: 0.0),
+                    .init(color: Self.green.opacity(0), location: 0.62),
+                    .init(color: Self.green.opacity(0.7), location: 0.86),
+                    .init(color: .white, location: 0.97),
+                    .init(color: Self.green.opacity(0), location: 1.0)
+                ]),
+                center: .center,
+                angle: .degrees(phase * 360)
+            )
+            let shape = RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
+            ZStack {
+                shape.stroke(gradient, lineWidth: 6).blur(radius: 5)
+                shape.stroke(gradient, lineWidth: 1.8)
+            }
+        }
+        .allowsHitTesting(false)
     }
 }
 

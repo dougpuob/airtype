@@ -20,6 +20,7 @@ final class SettingsWindowController: NSObject, NSWindowDelegate, NSOutlineViewD
     static let recordingTabID = "localapp.recording"
     static let onDeviceASRTabID = "voice.on-device-asr"
     static let labTabID = "experimental.lab"
+    static let dashboardTabID = "overview.dashboard"
 
     /// (new config, use Remote ASR as the active engine)
     var onSave: ((AirTypeConfig, Bool) -> Void)?
@@ -185,6 +186,9 @@ final class SettingsWindowController: NSObject, NSWindowDelegate, NSOutlineViewD
 
     // Experimental ▸ Lab (ASR side-by-side comparison; isolated from dictation)
     private var labPane: LabPaneController?
+
+    // Overview ▸ Dashboard (dictation stats from history.sqlite)
+    private var dashboardPane: DashboardPaneController?
 
     private let footerStatus = NSTextField(labelWithString: "")
 
@@ -472,7 +476,14 @@ final class SettingsWindowController: NSObject, NSWindowDelegate, NSOutlineViewD
             SidebarLeaf(title: "Lab", sections: [Self.labTabID], view: lab.makeView())
         ]
 
+        let dashboard = DashboardPaneController()
+        dashboardPane = dashboard
+        let overviewLeaves: [SidebarLeaf] = [
+            SidebarLeaf(title: "Dashboard", sections: [Self.dashboardTabID], view: dashboard.makeView())
+        ]
+
         groups = [
+            SidebarGroup(title: "Overview", leaves: overviewLeaves),
             SidebarGroup(title: "Service Providers", leaves: providerLeaves),
             SidebarGroup(title: "Endpoint Profiles", leaves: endpointLeaves),
             SidebarGroup(title: "Voice Input", leaves: voiceLeaves),
@@ -546,6 +557,9 @@ final class SettingsWindowController: NSObject, NSWindowDelegate, NSOutlineViewD
         }
         if leaf.sections.contains(Self.labTabID) {
             labPane?.refresh()
+        }
+        if leaf.sections.contains(Self.dashboardTabID) {
+            dashboardPane?.refresh()
         }
     }
 
