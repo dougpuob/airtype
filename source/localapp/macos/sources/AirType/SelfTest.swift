@@ -164,7 +164,7 @@ enum SelfTest {
 
     private static func runPanelLayoutTest() -> Never {
         let font = NSFont.systemFont(ofSize: 13, weight: NSFont.Weight.medium)
-        let base = NSSize(width: 236, height: 96)
+        let base = NSSize(width: 242, height: 108)
         let samples: [(String, String)] = [
             ("empty", ""),
             ("short", "今天天氣很好"),

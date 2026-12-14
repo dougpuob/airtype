@@ -12,7 +12,8 @@ final class FloatingPanelController {
     // upward: positioning puts the panel's bottom edge above the caret, so that edge stays where it was.
     // Width 236 = glow inset + padding + timer + waveform + the 18pt "previous input" slot on the right of the waveform.
     // Height 108 = 96 + 12 for the target app name under the icon.
-    private let normalSize = NSSize(width: 236, height: 108)
+    // Width 242 = 236 + left column 42 -> 48 + gap 6 -> 10 - left padding 8 -> 4, so the waveform keeps its 140pt.
+    private let normalSize = NSSize(width: 242, height: 108)
     private let errorSize = NSSize(width: 308, height: 108)
     // localapp: wider panel that shows the streaming (partial) transcript under the timer row.
     private let textSize = NSSize(width: 388, height: 130)
@@ -427,8 +428,9 @@ struct RemotePreviewLayout {
     var maxWidth: CGFloat
 
     /// glowInset 4 + horizontal padding 8 on each side, plus the leading inset of the text (timer slot + spacing).
-    static let horizontalChrome: CGFloat = FloatingPanelView.glowInset * 2 + 8 * 2
-    static let textLeadingInset: CGFloat = FloatingPanelView.timerSlotWidth + 6
+    static let horizontalChrome: CGFloat = FloatingPanelView.glowInset * 2
+        + FloatingPanelView.contentLeadingPadding + FloatingPanelView.contentTrailingPadding
+    static let textLeadingInset: CGFloat = FloatingPanelView.timerSlotWidth + FloatingPanelView.leftColumnGap
     static let textTrailingInset: CGFloat = 6
     static let widthSlack: CGFloat = 6
     static let maxWidthFactor: CGFloat = 2
@@ -471,7 +473,10 @@ struct RemotePreviewLayout {
         let maxHeight = max(baseSize.height, visibleSize.height * maxHeightScreenFraction)
         let maxLines = max(1, Int(floor((maxHeight - baseSize.height + iconRowHeight) / lineHeight)))
         let shown = min(lines, maxLines)
-        let height = baseSize.height + CGFloat(max(0, shown - 1)) * lineHeight
+        // The text is top-aligned beside the icon column, which is iconRowHeight (40pt) tall and holds the first
+        // two lines (16pt each in SwiftUI). Only the part of the text taller than that column needs extra height;
+        // adding (shown - 1) lines left about one empty line under the text once it wrapped to two lines.
+        let height = baseSize.height + max(0, CGFloat(shown) * lineHeight - iconRowHeight)
         return RemotePreviewLayout(
             panelSize: NSSize(width: width, height: height), lines: lines,
             lineLimit: lines > maxLines ? maxLines : nil,
@@ -647,7 +652,7 @@ struct FloatingPanelView: View {
                 // Same row in every state (preparing, recording, transcribing, finalizing, retry): the timer slot has a
                 // fixed width and the waveform stays in place (resting bars once recording stops), so the app icon
                 // below never moves when the recording is sent.
-                HStack(spacing: 6) {
+                HStack(spacing: Self.leftColumnGap) {
                     Text(model.elapsedText)
                         .font(.system(size: 12, weight: .bold, design: .default))
                         .monospacedDigit()
@@ -684,7 +689,7 @@ struct FloatingPanelView: View {
                             .truncationMode(.head)
                             .fixedSize(horizontal: false, vertical: true)
                             .frame(maxWidth: .infinity, alignment: .leading)
-                            .padding(.leading, 6)
+                            .padding(.leading, Self.leftColumnGap)
                             .padding(.trailing, RemotePreviewLayout.textTrailingInset)
                     }
                 }
@@ -700,7 +705,8 @@ struct FloatingPanelView: View {
               }
             }
         }
-        .padding(.horizontal, 8)
+        .padding(.leading, Self.contentLeadingPadding)
+        .padding(.trailing, Self.contentTrailingPadding)
         .padding(.vertical, 6)
         // Normal content is top-aligned (so the button above lines up with the timer row); errors stay centred.
         .padding(.top, model.errorText == nil ? Self.contentTopNudge : 0)
@@ -775,8 +781,13 @@ struct FloatingPanelView: View {
     /// "Previous input" button: size, and its distance from the panel's right / top edge. The timer/waveform row is
     /// 38pt tall and starts glowInset + 6 (padding) + contentTopNudge from the top, so the button is centred on it.
     static let replaySlot: CGFloat = 18
-    /// Fixed width of the timer text ("00:00" or "..." while preparing).
-    static let timerSlotWidth: CGFloat = 42
+    /// Fixed width of the timer text ("00:00" or "..." while preparing). 48 (was 42) gives "00:00" more room.
+    static let timerSlotWidth: CGFloat = 48
+    /// Left column moved closer to the panel's left edge (was 8, same as the right).
+    static let contentLeadingPadding: CGFloat = 4
+    static let contentTrailingPadding: CGFloat = 8
+    /// Gap between the left column (timer / icon / app name) and the waveform and preview text (was 6).
+    static let leftColumnGap: CGFloat = 10
     static let contentTopNudge: CGFloat = 4
     static let replayRightInset: CGFloat = glowInset + 8
     static let replayTopInset: CGFloat = glowInset + 6 + contentTopNudge + (38 - replaySlot) / 2
