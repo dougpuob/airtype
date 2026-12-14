@@ -2,7 +2,7 @@ import AVFoundation
 import AppKit
 import Foundation
 
-/// Settings window: left sidebar (Service Providers / Endpoint Profiles / Voice Input / Others / Obsidian)
+/// Settings window: left sidebar (Service Providers / Endpoint Profiles / Voice Input / Others / Obsidian / Experimental)
 /// with a detail pane on the right. Leaves map to sections of ~/.airtype/config.json; Apply / Save writes
 /// JSON through ConfigStore and the coordinator reloads it in-app.
 ///
@@ -19,6 +19,8 @@ final class SettingsWindowController: NSObject, NSWindowDelegate, NSOutlineViewD
     static let localWhisperTabID = "localapp.local-whisper"
     static let recordingTabID = "localapp.recording"
     static let onDeviceASRTabID = "voice.on-device-asr"
+    static let labTabID = "experimental.lab"
+    static let dashboardTabID = "overview.dashboard"
 
     /// (new config, use Remote ASR as the active engine)
     var onSave: ((AirTypeConfig, Bool) -> Void)?
@@ -182,6 +184,12 @@ final class SettingsWindowController: NSObject, NSWindowDelegate, NSOutlineViewD
     private var voiceHistoryPane: HistorySettingsPaneController?
     private var obsidianHistoryPane: HistorySettingsPaneController?
 
+    // Experimental ▸ Lab (ASR side-by-side comparison; isolated from dictation)
+    private var labPane: LabPaneController?
+
+    // Overview ▸ Dashboard (dictation stats from history.sqlite)
+    private var dashboardPane: DashboardPaneController?
+
     private let footerStatus = NSTextField(labelWithString: "")
 
     init(configPath: String) {
@@ -268,6 +276,7 @@ final class SettingsWindowController: NSObject, NSWindowDelegate, NSOutlineViewD
     func windowWillClose(_ notification: Notification) {
         micTimer?.invalidate()
         micTimer = nil
+        labPane?.releaseResources()
     }
 
     // MARK: - Window
@@ -461,12 +470,26 @@ final class SettingsWindowController: NSObject, NSWindowDelegate, NSOutlineViewD
         ].compactMap { $0 }
         obsidianLeaves.append(SidebarLeaf(title: "History", sections: ["obsidian.history"], view: buildObsidianHistoryTab()))
 
+        let lab = LabPaneController(configProvider: { [weak self] in self?.baseConfig ?? AirTypeConfig() })
+        labPane = lab
+        let experimentalLeaves: [SidebarLeaf] = [
+            SidebarLeaf(title: "Lab", sections: [Self.labTabID], view: lab.makeView())
+        ]
+
+        let dashboard = DashboardPaneController()
+        dashboardPane = dashboard
+        let overviewLeaves: [SidebarLeaf] = [
+            SidebarLeaf(title: "Dashboard", sections: [Self.dashboardTabID], view: dashboard.makeView())
+        ]
+
         groups = [
+            SidebarGroup(title: "Overview", leaves: overviewLeaves),
             SidebarGroup(title: "Service Providers", leaves: providerLeaves),
             SidebarGroup(title: "Endpoint Profiles", leaves: endpointLeaves),
             SidebarGroup(title: "Voice Input", leaves: voiceLeaves),
             SidebarGroup(title: "Others", leaves: otherLeaves),
-            SidebarGroup(title: "Obsidian", leaves: obsidianLeaves)
+            SidebarGroup(title: "Obsidian", leaves: obsidianLeaves),
+            SidebarGroup(title: "Experimental", leaves: experimentalLeaves)
         ].filter { !$0.leaves.isEmpty }
     }
 
@@ -531,6 +554,12 @@ final class SettingsWindowController: NSObject, NSWindowDelegate, NSOutlineViewD
         }
         if leaf.sections.contains(Self.recordingTabID) {
             refreshRecordingLLMProfiles(selected: currentLLMPolishProfileSelection())
+        }
+        if leaf.sections.contains(Self.labTabID) {
+            labPane?.refresh()
+        }
+        if leaf.sections.contains(Self.dashboardTabID) {
+            dashboardPane?.refresh()
         }
     }
 

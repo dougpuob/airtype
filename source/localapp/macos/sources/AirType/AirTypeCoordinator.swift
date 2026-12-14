@@ -163,6 +163,38 @@ final class AirTypeCoordinator: NSObject, ObservableObject, NSMenuDelegate {
                 self?.configStore.updateFloatingPosition(xRatio: xRatio, yRatio: yRatio)
             }
         )
+        floatingPanel?.onReplayPrevious = { [weak self] in
+            self?.replayPreviousInput()
+        }
+    }
+
+    /// Floating panel "previous input" button (only shown while recording): stop the current recording without
+    /// transcribing it, and deliver the transcript of the previous recording instead.
+    private func replayPreviousInput() {
+        guard recordingState == .recording else { return }
+        // Load the previous audio first; the current recording becomes the new "previous" inside stopRecording.
+        guard let previous = LastInputStore.load() else {
+            Logger.shared.log("\(inputLogPrefix(activeInputID))previous input requested but no previous recording is stored")
+            return
+        }
+        Logger.shared.log("\(inputLogPrefix(activeInputID))previous input requested: current recording is not transcribed; previous_pcm_bytes=\(previous.count)")
+        stopRecording(replayingPrevious: previous)
+    }
+
+    /// Replaces the engine's current (live) session with one fed the stored audio, like Lab / --selftest-wav do:
+    /// cancel, startSession, feed 100 ms chunks. finish() is called by the normal stop flow afterwards.
+    private func feedPreviousRecording(_ pcm: Data) {
+        let mode = configStore.config.chineseMode.mode
+        let language = engine.kind.isRemote ? mode : recognitionLanguage
+        engine.cancel()
+        engine.startSession(language: language) { _ in }
+        let chunk = 1600 * MemoryLayout<Int16>.size
+        var offset = pcm.startIndex
+        while offset < pcm.endIndex {
+            let end = min(offset + chunk, pcm.endIndex)
+            engine.feed(pcm.subdata(in: offset..<end))
+            offset = end
+        }
     }
 
     private func setupHotkey() {
@@ -385,6 +417,7 @@ final class AirTypeCoordinator: NSObject, ObservableObject, NSMenuDelegate {
         recordingState = .preparing
         statusItem?.button?.image = StatusIcon.make(recording: true)
         hotkeyMonitor?.armEscapeCancel()
+        floatingPanel?.setRemoteEngine(engine.kind.isRemote)
         floatingPanel?.showPreparing(targetPID: targetApp?.processIdentifier)
 
         let config = configStore.config
@@ -458,7 +491,11 @@ final class AirTypeCoordinator: NSObject, ObservableObject, NSMenuDelegate {
         let config = configStore.config
         let inputID = activeInputID
         recordingState = .recording
-        floatingPanel?.showRecording(targetPID: targetApp?.processIdentifier ?? NSWorkspace.shared.frontmostApplication?.processIdentifier)
+        floatingPanel?.setRemoteEngine(engine.kind.isRemote)
+        floatingPanel?.showRecording(
+            targetPID: targetApp?.processIdentifier ?? NSWorkspace.shared.frontmostApplication?.processIdentifier,
+            canReplayPrevious: LastInputStore.hasPrevious
+        )
         liveTyper.reset()
         latestDisplayText = ""
         liveTargetPID = NSWorkspace.shared.frontmostApplication?.processIdentifier
@@ -512,13 +549,22 @@ final class AirTypeCoordinator: NSObject, ObservableObject, NSMenuDelegate {
         guard recordingState == .recording, activeInputID == inputID else { return }
         let display = TranscriptFormatter.format(raw, mode: mode)
         latestDisplayText = display
-        floatingPanel?.setPartialText(display)
+        if engine.kind.isRemote {
+            // Remote previews (whole-recording uploads every 5 s) are shown under the waveform in the panel;
+            // Live Typing is off for remote (liveTypingActive), so nothing is typed into the target app.
+            floatingPanel?.setRemotePreviewText(display)
+        } else {
+            floatingPanel?.setPartialText(display)
+        }
         if liveTypingActive, targetIsFrontmost, AXIsProcessTrusted() {
             liveTyper.apply(display)
         }
     }
 
-    private func stopRecording() {
+    /// previousPCM != nil: the "previous input" button was clicked. The recording in progress is stored as the new
+    /// last input and written to history as SKIPPED (audio archived if configured) but not transcribed; the engine is
+    /// fed previousPCM instead and everything after that (LLM polish, delivery, history row) is the normal flow.
+    private func stopRecording(replayingPrevious previousPCM: Data? = nil) {
         let inputID = activeInputID
         let inputStartedAt = activeInputStartedAt
         Logger.shared.log("\(inputLogPrefix(inputID))hotkey gesture received; recording stop requested")
@@ -541,9 +587,38 @@ final class AirTypeCoordinator: NSObject, ObservableObject, NSMenuDelegate {
         }
 
         let recordedPCM = audioRecorder.stopStreaming()
+        // Every finished recording becomes the new "previous input" (success or not).
+        LastInputStore.save(pcm: recordedPCM)
         let archiveDirectory = configStore.config.recording.voiceAudioDirectory
             .trimmingCharacters(in: .whitespacesAndNewlines)
-        if !archiveDirectory.isEmpty, let inputID, !recordedPCM.isEmpty {
+        var deliveryStartedAt = inputStartedAt
+        if let previousPCM {
+            if !archiveDirectory.isEmpty, let inputID, !recordedPCM.isEmpty {
+                pendingVoicePCM[inputID] = recordedPCM
+            }
+            // The current recording: history row without transcript (+ Opus archive when voice_audio_dir is set).
+            recordVoiceHistory(
+                asrText: "", llmText: nil, llmUsed: false, result: "SKIPPED",
+                startedAt: inputStartedAt, inputID: inputID, targetApp: targetApp
+            )
+            // Live Typing: take back what this recording already typed, as Escape does.
+            if !liveTyper.typed.isEmpty {
+                if targetIsFrontmost, AXIsProcessTrusted() {
+                    Logger.shared.log("\(inputLogPrefix(inputID))previous input: erasing \(liveTyper.typed.count) live-typed characters")
+                    liveTyper.erase()
+                } else {
+                    Logger.shared.log("\(inputLogPrefix(inputID))previous input: target app is not frontmost, \(liveTyper.typed.count) live-typed characters stay in the app")
+                }
+            }
+            liveTyper.reset()
+            // The panel text belongs to the recording that was just set aside, not to the replayed one.
+            floatingPanel?.setRemotePreviewText("")
+            feedPreviousRecording(previousPCM)
+            deliveryStartedAt = Date()
+            if !archiveDirectory.isEmpty, let inputID {
+                pendingVoicePCM[inputID] = previousPCM
+            }
+        } else if !archiveDirectory.isEmpty, let inputID, !recordedPCM.isEmpty {
             pendingVoicePCM[inputID] = recordedPCM
         }
         if configStore.config.microphone.mode == "on_demand" {
@@ -580,7 +655,7 @@ final class AirTypeCoordinator: NSObject, ObservableObject, NSMenuDelegate {
                         llmUsed: false,
                         targetApp: targetApp,
                         inputID: inputID,
-                        startedAt: inputStartedAt
+                        startedAt: deliveryStartedAt
                     )
                     return
                 }
@@ -608,7 +683,7 @@ final class AirTypeCoordinator: NSObject, ObservableObject, NSMenuDelegate {
                             llmUsed: llmText != nil,
                             targetApp: targetApp,
                             inputID: inputID,
-                            startedAt: inputStartedAt
+                            startedAt: deliveryStartedAt
                         )
                     }
                 }
@@ -638,7 +713,8 @@ final class AirTypeCoordinator: NSObject, ObservableObject, NSMenuDelegate {
                 llmUsed: llmUsed,
                 result: result,
                 startedAt: startedAt,
-                inputID: inputID
+                inputID: inputID,
+                targetApp: targetApp
             )
         }
         if liveTypingActive, targetIsFrontmost, AXIsProcessTrusted() {
@@ -698,7 +774,8 @@ final class AirTypeCoordinator: NSObject, ObservableObject, NSMenuDelegate {
         llmUsed: Bool,
         result: String,
         startedAt: Date?,
-        inputID: Int?
+        inputID: Int?,
+        targetApp: RunningAppIdentity?
     ) {
         let kind = engine.kind
         let llm = polishServer()
@@ -728,7 +805,9 @@ final class AirTypeCoordinator: NSObject, ObservableObject, NSMenuDelegate {
             durationMs: durationMs,
             audioPCM: audioPCM,
             audioDirectory: configStore.config.recording.voiceAudioDirectory,
-            recordedAt: startedAt ?? Date()
+            recordedAt: startedAt ?? Date(),
+            appName: targetApp?.localizedName,
+            appBundleID: targetApp?.bundleIdentifier
         )
     }
 
@@ -763,6 +842,10 @@ final class AirTypeCoordinator: NSObject, ObservableObject, NSMenuDelegate {
         }
         liveTyper.reset()
 
+        // The aborted (e.g. Escape) recording is still the "previous input" for the next one.
+        if wasRecording {
+            LastInputStore.save(pcm: audioRecorder.stopStreaming())
+        }
         if configStore.config.microphone.mode == "on_demand" {
             audioRecorder.stop()
         } else {

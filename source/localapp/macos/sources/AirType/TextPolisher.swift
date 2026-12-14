@@ -56,34 +56,34 @@ enum TextPolisher {
         return trimmed.isEmpty ? systemPrompt : trimmed
     }
 
-    static func polish(_ text: String, llm: LLMServerConfig, systemPromptOverride: String? = nil, completion: @escaping (String?) -> Void) {
-        let input = text.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !input.isEmpty else { completion(nil); return }
+    /// Builds the OpenAI-compatible /v1/chat/completions request used by LLM polish and by Settings > Lab merge.
+    /// Returns nil when the endpoint URL or model is missing. Thinking follows the profile.
+    static func chatRequest(
+        llm: LLMServerConfig,
+        systemPrompt: String,
+        user: String,
+        timeout: TimeInterval
+    ) -> (request: URLRequest, model: String)? {
         let model = resolvedModel(for: llm)
         var base = llm.endpoint.trimmingCharacters(in: .whitespacesAndNewlines)
         while base.hasSuffix("/") { base.removeLast() }
         let urlString = base.hasSuffix("/v1") ? "\(base)/chat/completions" : "\(base)/v1/chat/completions"
-        guard !model.isEmpty, let url = URL(string: urlString) else {
-            Logger.shared.log("LLM polish skipped: missing endpoint/model (profile=\(llm.name), endpoint=\(llm.endpoint), model=\(model))")
-            completion(nil)
-            return
-        }
+        guard !model.isEmpty, let url = URL(string: urlString) else { return nil }
 
         let thinking = llm.thinking
-        let prompt = resolvedSystemPrompt(systemPromptOverride)
         let body: [String: Any] = [
             "model": model,
             "stream": false,
             "temperature": 0.2,
             "messages": [
-                ["role": "system", "content": prompt],
-                ["role": "user", "content": input],
+                ["role": "system", "content": systemPrompt],
+                ["role": "user", "content": user],
             ],
-            // Prefer config `thinking`; polish defaults to off when unset/false for speed.
+            // Prefer config thinking; polish defaults to off when unset/false for speed.
             "chat_template_kwargs": ["enable_thinking": thinking],
             "think": thinking,
         ]
-        var request = URLRequest(url: url, timeoutInterval: timeoutSeconds)
+        var request = URLRequest(url: url, timeoutInterval: timeout)
         request.httpMethod = "POST"
         request.setValue("application/json", forHTTPHeaderField: "Content-Type")
         // Cloudflare in front of omlx.dougpuob.uk may challenge non-browser user agents.
@@ -95,6 +95,32 @@ enum TextPolisher {
             request.setValue("Bearer \(llm.apiKey)", forHTTPHeaderField: "Authorization")
         }
         request.httpBody = try? JSONSerialization.data(withJSONObject: body)
+        return (request, model)
+    }
+
+    /// choices[0].message.content of a chat-completions response, or nil.
+    static func messageContent(from data: Data?) -> String? {
+        guard let data,
+              let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+              let choices = json["choices"] as? [[String: Any]],
+              let message = choices.first?["message"] as? [String: Any],
+              let content = message["content"] as? String else { return nil }
+        return content
+    }
+
+    static func polish(_ text: String, llm: LLMServerConfig, systemPromptOverride: String? = nil, completion: @escaping (String?) -> Void) {
+        let input = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !input.isEmpty else { completion(nil); return }
+        guard let (request, model) = chatRequest(
+            llm: llm,
+            systemPrompt: resolvedSystemPrompt(systemPromptOverride),
+            user: input,
+            timeout: timeoutSeconds
+        ) else {
+            Logger.shared.log("LLM polish skipped: missing endpoint/model (profile=\(llm.name), endpoint=\(llm.endpoint), model=\(resolvedModel(for: llm)))")
+            completion(nil)
+            return
+        }
 
         let started = Date()
         URLSession.shared.dataTask(with: request) { data, response, error in
@@ -105,11 +131,7 @@ enum TextPolisher {
                 return
             }
             let status = (response as? HTTPURLResponse)?.statusCode ?? 0
-            guard status == 200, let data,
-                  let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
-                  let choices = json["choices"] as? [[String: Any]],
-                  let message = choices.first?["message"] as? [String: Any],
-                  let content = message["content"] as? String else {
+            guard status == 200, let content = messageContent(from: data) else {
                 Logger.shared.log("LLM polish failed after \(elapsed)s: HTTP \(status), unexpected response")
                 completion(nil)
                 return
