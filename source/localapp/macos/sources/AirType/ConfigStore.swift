@@ -954,15 +954,23 @@ final class ConfigStore: ObservableObject {
     }
 
     private static func findProjectRoot(startingAt start: URL) -> URL? {
-        var current = start
+        // Standardize so directory URLs such as Bundle.main.bundleURL ("file:///Applications/AirType.app/")
+        // are handled correctly. Without this, deletingLastPathComponent() on "file:///" yields
+        // "file:///../", "file:///../../", ... whose .path never equals the current .path,
+        // so the loop never ends (100% CPU hang when launched from /Applications with cwd /).
+        var current = start.standardizedFileURL
         while true {
             let backendPath = current.appendingPathComponent("source/webui/app/main.py").path
             if FileManager.default.fileExists(atPath: backendPath) {
                 return current
             }
 
-            let parent = current.deletingLastPathComponent()
-            if parent.path == current.path {
+            let currentPath = current.standardizedFileURL.path
+            if currentPath == "/" {
+                return nil
+            }
+            let parent = current.deletingLastPathComponent().standardizedFileURL
+            if parent.path == currentPath {
                 return nil
             }
             current = parent
