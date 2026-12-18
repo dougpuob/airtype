@@ -89,6 +89,7 @@ cat > "$CONTENTS_DIR/Info.plist" <<PLIST
   <key>CFBundleShortVersionString</key><string>0.0.1-experiment</string>
   <key>CFBundleVersion</key><string>0.0.1</string>
   <key>LSUIElement</key><true/>
+  <key>LSMultipleInstancesProhibited</key><true/>
   <key>CFBundleURLTypes</key>
   <array>
     <dict>
@@ -139,4 +140,43 @@ echo "--- signature summary ---"
 codesign -dvvv "$APP_DIR" 2>&1 | egrep 'Identifier=|Format=|Signature=|Authority=|TeamIdentifier=|CDHash=|CodeDirectory|flags='
 echo
 echo "Built: $APP_DIR"
-echo "Run:   open \"$APP_DIR\""
+
+# Install into the single unified location /Applications/AirType.app (Douglas, 2026-12-18).
+# Stage a copy next to the destination, then swap it in, so a failed copy never leaves
+# /Applications/AirType.app half-written. Set AIRTYPE_SKIP_INSTALL=1 to only build dist/.
+INSTALL_DIR="/Applications"
+INSTALL_APP="$INSTALL_DIR/$APP_NAME.app"
+LSREGISTER="/System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister"
+if [[ "${AIRTYPE_SKIP_INSTALL:-}" == "1" ]]; then
+  echo "Skipped install (AIRTYPE_SKIP_INSTALL=1)."
+  echo "Run:   open \"$APP_DIR\""
+  exit 0
+fi
+if [[ ! -w "$INSTALL_DIR" ]]; then
+  echo "error: $INSTALL_DIR is not writable; cannot install $INSTALL_APP" >&2
+  exit 1
+fi
+STAGE_APP="$INSTALL_DIR/.$APP_NAME.app.installing.$$"
+PREV_APP="$INSTALL_DIR/.$APP_NAME.app.previous.$$"
+rm -rf "$STAGE_APP" "$PREV_APP"
+ditto "$APP_DIR" "$STAGE_APP"
+codesign --verify --deep --strict "$STAGE_APP"
+if [[ -e "$INSTALL_APP" ]]; then
+  mv "$INSTALL_APP" "$PREV_APP"
+fi
+if ! mv "$STAGE_APP" "$INSTALL_APP"; then
+  echo "error: could not move staged app to $INSTALL_APP" >&2
+  [[ -e "$PREV_APP" ]] && mv "$PREV_APP" "$INSTALL_APP"
+  rm -rf "$STAGE_APP"
+  exit 1
+fi
+rm -rf "$PREV_APP"
+
+# Make LaunchServices use /Applications/AirType.app for airtype:// and drop the dist/ registration.
+"$LSREGISTER" -f "$INSTALL_APP"
+if [[ -d "$APP_DIR" ]]; then
+  "$LSREGISTER" -u "$APP_DIR" || true
+fi
+
+echo "Installed: $INSTALL_APP"
+echo "Run:       open \"$INSTALL_APP\""
