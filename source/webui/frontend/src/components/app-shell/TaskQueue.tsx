@@ -1,12 +1,9 @@
 import CloseRoundedIcon from "@mui/icons-material/CloseRounded";
 import { Box, Button, Chip, IconButton, LinearProgress, Typography, useMediaQuery, useTheme } from "@mui/material";
-import { useQueryClient } from "@tanstack/react-query";
 import { useLocation, useNavigate } from "react-router-dom";
 import { useCancelClipRequestMutation, useDeleteClipRequestMutation, type ClipRequest } from "../../api/clipRequests";
-import { useSettingsQuery } from "../../api/settings";
 import { useObsidianExportMutation } from "../../api/obsidianExports";
-import { openObsidianDraft } from "../../utils/obsidian";
-import { clipHasNote, loadFullClipRequest, useSaveClipRequestMutation } from "../../api/clipRequests";
+import { clipHasNote } from "../../api/clipRequests";
 import { useClipRequestSelection } from "./ClipRequestContext";
 
 const statusLabel: Record<string, string> = {
@@ -17,10 +14,11 @@ const statusLabel: Record<string, string> = {
   duplicate_cancelled: "Duplicate cancelled"
 };
 
-const statusColor: Record<string, string> = {
+/** Status dot colours for the queue list. */
+const statusDotColor: Record<string, string> = {
   queued: "#647084",
-  running: "#4052BA",
-  completed: "#1F7A4D",
+  running: "#1F7A4D",
+  completed: "#111827",
   failed: "#B42318",
   duplicate_cancelled: "#B54708"
 };
@@ -77,10 +75,9 @@ export function TaskQueue({ onOpenRequest }: { onOpenRequest?: () => void } = {}
   const { requests, selectedId, select } = useClipRequestSelection();
   const cancelClip = useCancelClipRequestMutation();
   const deleteClip = useDeleteClipRequestMutation();
-  const saveClip = useSaveClipRequestMutation();
   const exportObsidian = useObsidianExportMutation();
   const readyCount = requests.filter((item) => item.status === "completed" && clipHasNote(item)).length;
-  const saving = saveClip.isPending || exportObsidian.isPending;
+  const saving = exportObsidian.isPending;
 
   async function saveAllRequests() {
     try {
@@ -90,8 +87,6 @@ export function TaskQueue({ onOpenRequest }: { onOpenRequest?: () => void } = {}
       window.alert(`Save all failed: ${error instanceof Error ? error.message : String(error)}`);
     }
   }
-  const settingsQuery = useSettingsQuery();
-  const queryClient = useQueryClient();
   const navigate = useNavigate();
   const location = useLocation();
 
@@ -99,30 +94,6 @@ export function TaskQueue({ onOpenRequest }: { onOpenRequest?: () => void } = {}
     select(id);
     if (location.pathname !== "/v-to-text") navigate("/v-to-text");
     onOpenRequest?.();
-  }
-
-  async function saveRequest(request: ClipRequest) {
-    if (request.status !== "completed" || !clipHasNote(request)) return;
-    if (!isMobile) {
-      try {
-        await exportObsidian.mutateAsync([request.id]);
-      } catch (error) {
-        window.alert(`Save failed: ${error instanceof Error ? error.message : String(error)}`);
-      }
-      return;
-    }
-    // Mobile: mark saved before opening Obsidian. obsidian:// switches away
-    // from the browser and can cancel the mark-saved request if it runs after.
-    const full = await loadFullClipRequest(queryClient, request);
-    if (!full.note) return;
-    await saveClip.mutateAsync(request.id);
-    await openObsidianDraft(
-      { noteTitle: full.note_title || full.title || "Untitled", note: full.note },
-      {
-        defaultFolder: settingsQuery.data?.obsidian?.default_folder,
-        vaultName: settingsQuery.data?.obsidian?.vault_name
-      }
-    );
   }
 
   return (
@@ -194,33 +165,43 @@ export function TaskQueue({ onOpenRequest }: { onOpenRequest?: () => void } = {}
                 >
                   <CloseRoundedIcon sx={{ fontSize: 16 }} />
                 </IconButton>
-                <Box sx={{ display: "flex", justifyContent: "space-between", gap: 1, mb: 0.25, alignItems: "center" }}>
-                  <Box sx={{ display: "flex", alignItems: "center", gap: 0.5, minWidth: 0, flex: 1 }}>
-                    <Typography variant="caption" fontWeight={600} noWrap>
-                      {formatClipTime(task.id)}
-                    </Typography>
-                    <Chip
-                      size="small"
-                      variant="outlined"
-                      label={clipKindLabel(task.kind)}
-                      sx={{ height: 18, "& .MuiChip-label": { px: 0.75, fontSize: 10 } }}
-                    />
-                  </Box>
-                  <Typography variant="caption" fontWeight={600} noWrap sx={{ color: statusColor[task.status] || "#647084" }}>
-                    {statusLabel[task.status] || task.status}
-                  </Typography>
-                </Box>
                 <Box sx={{ display: "flex", alignItems: "center", gap: 0.5, minWidth: 0, mb: 0.25 }}>
+                  <Box
+                    component="span"
+                    role="img"
+                    aria-label={clipStatusLabel(task.status)}
+                    title={clipStatusLabel(task.status)}
+                    sx={{
+                      flexShrink: 0,
+                      width: 8,
+                      height: 8,
+                      borderRadius: "50%",
+                      bgcolor: statusDotColor[task.status] || "#647084"
+                    }}
+                  />
+                  <Typography variant="caption" fontWeight={600} noWrap sx={{ flexShrink: 0 }}>
+                    {formatClipDateTime(task)}
+                  </Typography>
+                  <Chip
+                    size="small"
+                    variant="outlined"
+                    label={clipKindLabel(task.kind)}
+                    sx={{ height: 18, flexShrink: 0, "& .MuiChip-label": { px: 0.75, fontSize: 10 } }}
+                  />
                   <Chip
                     size="small"
                     color={clipOrigin(task) === "watching" ? "secondary" : "primary"}
                     label={clipOriginLabel(clipOrigin(task))}
                     sx={{ height: 18, flexShrink: 0, "& .MuiChip-label": { px: 0.75, fontSize: 10 } }}
                   />
-                  <Typography variant="caption" fontWeight={600} noWrap sx={{ minWidth: 0 }}>
-                    {clipAccount(task.source)}
-                  </Typography>
                 </Box>
+                <Typography
+                  variant="caption"
+                  fontWeight={600}
+                  sx={{ display: "block", overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}
+                >
+                  {clipDisplayTitle(task)}
+                </Typography>
                 <Typography
                   variant="caption"
                   color="text.secondary"
@@ -283,21 +264,6 @@ export function TaskQueue({ onOpenRequest }: { onOpenRequest?: () => void } = {}
                     Stop
                   </Button>
                 ) : null}
-                {task.status === "completed" ? (
-                  <Button
-                    size="small"
-                    variant="contained"
-                    fullWidth
-                    disabled={!clipHasNote(task) || saving}
-                    onClick={(event) => {
-                      event.stopPropagation();
-                      void saveRequest(task);
-                    }}
-                    sx={{ mt: 0.75, minHeight: 28, py: 0, fontSize: 12 }}
-                  >
-                    Save to Obsidian
-                  </Button>
-                ) : null}
               </Box>
             );
           })
@@ -305,6 +271,30 @@ export function TaskQueue({ onOpenRequest }: { onOpenRequest?: () => void } = {}
       </Box>
     </Box>
   );
+}
+
+/**
+ * `YYYY-MM-DD HH:MM:SS` (local time) for a queue item.
+ * Prefers `created_at` (ISO 8601 with seconds); falls back to the request id
+ * (`YYYYMMDD-HHMMSS`, with an optional `-N` suffix for same-second requests).
+ */
+export function formatClipDateTime(task: Pick<ClipRequest, "id" | "created_at">) {
+  const pad = (value: number) => String(value).padStart(2, "0");
+  const created = task.created_at ? new Date(task.created_at) : null;
+  if (created && !Number.isNaN(created.getTime())) {
+    return (
+      `${created.getFullYear()}-${pad(created.getMonth() + 1)}-${pad(created.getDate())} ` +
+      `${pad(created.getHours())}:${pad(created.getMinutes())}:${pad(created.getSeconds())}`
+    );
+  }
+  const match = /^(\d{4})(\d{2})(\d{2})-(\d{2})(\d{2})(\d{2})?/.exec(task.id);
+  if (!match) return task.id;
+  return `${match[1]}-${match[2]}-${match[3]} ${match[4]}:${match[5]}:${match[6] ?? "00"}`;
+}
+
+/** Pure title (no date/time); before the title is generated, the source account or status message. */
+export function clipDisplayTitle(task: Pick<ClipRequest, "title" | "source" | "message">) {
+  return task.title?.trim() || clipAccount(task.source) || task.message || task.source;
 }
 
 export function formatClipTime(id: string) {

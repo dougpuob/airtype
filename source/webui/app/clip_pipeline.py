@@ -263,7 +263,7 @@ def build_draft(
     """
     date_parts = _date_parts()
     clean_title = _sanitize_title(title) or "Untitled"
-    note_title = f"{date_parts['date']} {clean_title}"
+    note_title = f"{date_parts['note_stamp']} {clean_title}"
     source_list = _unique(sources)
     tags = _unique([
         date_parts["date"],
@@ -485,7 +485,11 @@ def _request_notes(request_id: str) -> str:
 def _date_parts() -> dict[str, str]:
     current = datetime.now().astimezone()
     day = current.strftime("%Y-%m-%d")
-    return {"date": day, "datetime": current.strftime("%Y-%m-%d %H:%M")}
+    return {
+        "date": day,
+        "datetime": current.strftime("%Y-%m-%d %H:%M"),
+        "note_stamp": current.strftime("%Y-%m-%dT%H%M%S"),
+    }
 
 
 def _sanitize_title(text: str) -> str:

@@ -210,5 +210,32 @@ class RunPostExternalPagesTests(unittest.TestCase):
         self.assertEqual(stored["external_content"], "")
 
 
+class NoteTitleFormatTests(unittest.TestCase):
+    def test_note_title_has_date_and_time_to_seconds(self) -> None:
+        from datetime import datetime, timezone, timedelta
+
+        fixed = datetime(2026, 12, 18, 23, 10, 20, tzinfo=timezone(timedelta(hours=8)))
+
+        class FixedDatetime(datetime):
+            @classmethod
+            def now(cls, tz=None):  # type: ignore[override]
+                return fixed
+
+        with patch.object(clip_pipeline, "datetime", FixedDatetime):
+            draft = clip_pipeline.build_draft(
+                kind="article",
+                title="Title text",
+                content="body",
+                polished="",
+                ai_tags="",
+                sources=["https://example.com/page"],
+                guid="guid",
+                share_url="",
+            )
+        self.assertEqual(draft["note_title"], "2026-12-18T231020 Title text")
+        self.assertEqual(draft["title"], "Title text")
+        self.assertIn("\n  - 2026-12-18\n", draft["note"])
+        self.assertEqual(draft["datetime"], "2026-12-18 23:10")
+
 if __name__ == "__main__":
     unittest.main()
