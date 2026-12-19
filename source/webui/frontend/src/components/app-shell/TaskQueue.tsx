@@ -14,13 +14,13 @@ const statusLabel: Record<string, string> = {
   duplicate_cancelled: "Duplicate cancelled"
 };
 
-/** Status dot colours for the queue list. */
-const statusDotColor: Record<string, string> = {
-  queued: "#647084",
-  running: "#1F7A4D",
-  completed: "#111827",
-  failed: "#B42318",
-  duplicate_cancelled: "#B54708"
+/** Status emoji for the queue list (text-sized, replaces the old colour dot). */
+const statusEmoji: Record<string, string> = {
+  queued: "⚪",
+  running: "🟢",
+  completed: "⚫",
+  failed: "🔴",
+  duplicate_cancelled: "🟠"
 };
 
 const kindLabel: Record<string, string> = {
@@ -171,14 +171,10 @@ export function TaskQueue({ onOpenRequest }: { onOpenRequest?: () => void } = {}
                     role="img"
                     aria-label={clipStatusLabel(task.status)}
                     title={clipStatusLabel(task.status)}
-                    sx={{
-                      flexShrink: 0,
-                      width: 8,
-                      height: 8,
-                      borderRadius: "50%",
-                      bgcolor: statusDotColor[task.status] || "#647084"
-                    }}
-                  />
+                    sx={{ flexShrink: 0, fontSize: "0.95rem", lineHeight: 1 }}
+                  >
+                    {statusEmoji[task.status] || "⚪"}
+                  </Box>
                   <Typography variant="caption" fontWeight={600} noWrap sx={{ flexShrink: 0 }}>
                     {formatClipDateTime(task)}
                   </Typography>
