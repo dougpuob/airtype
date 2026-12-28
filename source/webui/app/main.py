@@ -57,6 +57,7 @@ from . import clip_pipeline
 from . import clip_requests
 from . import daily_captures
 from . import obsidian_exports
+from . import obsidian_server
 from . import ai_routes
 from . import cli_routes
 from . import grok_cli
@@ -1059,6 +1060,7 @@ def _settings_request_to_nested(incoming: Dict[str, Any]) -> Dict[str, Any]:
                 "default_folder",
                 obsidian_input.get("default-folder", current_obsidian.get("default_folder", "")),
             ),
+            **_obsidian_server_settings_input(obsidian_input, current_obsidian),
         },
         "capture_post": {
             "ai_title_enabled": bool(
@@ -2780,6 +2782,12 @@ async def check_watch_now(target_id: str):
 
 class ObsidianExportBody(BaseModel):
     ids: Optional[list[str]] = None
+    mode: Optional[str] = None
+
+
+class ObsidianDraftBody(BaseModel):
+    title: str = ""
+    markdown: str
 
 
 class ObsidianExportCompleteBody(BaseModel):
@@ -2799,9 +2807,56 @@ def _obsidian_default_folder() -> str:
     return str(obsidian.get("default_folder") or "").strip()
 
 
+def _obsidian_server_settings_input(incoming: Dict[str, Any], current: Dict[str, Any]) -> Dict[str, Any]:
+    mode = incoming.get("save_mode", incoming.get("save-mode", current.get("save_mode", "localapp")))
+    mode = str(mode or "localapp").strip().lower()
+    if mode not in ("localapp", "server"):
+        raise HTTPException(status_code=400, detail="Obsidian save mode must be 'localapp' or 'server'.")
+    path = incoming.get(
+        "server_vault_path",
+        incoming.get("server-vault-path", current.get("server_vault_path", obsidian_server.DEFAULT_SERVER_PATH)),
+    )
+    path = str(path or "").strip() or obsidian_server.DEFAULT_SERVER_PATH
+    if "server_vault_path" in incoming or "server-vault-path" in incoming:
+        try:
+            obsidian_server.resolve_path(path)
+        except ValueError as error:
+            raise HTTPException(status_code=400, detail=str(error)) from error
+    return {"save_mode": mode, "server_vault_path": path}
+
+
+@app.get("/api/obsidian/browse")
+def browse_obsidian_directory(path: Optional[str] = None):
+    """Read-only listing of server directories for choosing where notes are saved."""
+    settings = _read_app_settings().get("obsidian") or {}
+    try:
+        return JSONResponse(obsidian_server.browse(path, settings), headers={"Cache-Control": "no-store"})
+    except ValueError as error:
+        raise HTTPException(status_code=400, detail=str(error)) from error
+
+
+@app.post("/api/obsidian/draft")
+def save_obsidian_draft(body: ObsidianDraftBody):
+    """Write a single draft note directly to the configured server directory."""
+    settings = _read_app_settings().get("obsidian") or {}
+    try:
+        return obsidian_server.save_draft(settings, body.title, body.markdown)
+    except ValueError as error:
+        raise HTTPException(status_code=400, detail=str(error)) from error
+
+
 @app.post("/api/obsidian-exports")
 async def create_obsidian_export(request: Request, body: ObsidianExportBody):
-    """Build a Local App import manifest for one or many completed notes."""
+    """Save notes on the server or build a Local App import manifest."""
+    settings = (_read_app_settings().get("obsidian") or {})
+    mode = body.mode if body.mode is not None else str(settings.get("save_mode") or "localapp")
+    if mode not in ("localapp", "server"):
+        raise HTTPException(status_code=400, detail="Obsidian save mode must be 'localapp' or 'server'.")
+    if mode == "server":
+        try:
+            return await asyncio.to_thread(obsidian_server.save_all, settings, ids=body.ids)
+        except ValueError as error:
+            raise HTTPException(status_code=400, detail=str(error)) from error
     try:
         return await asyncio.to_thread(
             obsidian_exports.create,

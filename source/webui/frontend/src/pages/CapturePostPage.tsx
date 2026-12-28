@@ -267,12 +267,14 @@ export function CapturePostPage() {
       return;
     }
     try {
-      await openObsidianDraft(draft, {
+      const server = settingsQuery.data?.obsidian?.save_mode === "server";
+      const savedPath = await openObsidianDraft(draft, {
         defaultFolder: settingsQuery.data?.obsidian?.default_folder,
-        vaultName: settingsQuery.data?.obsidian?.vault_name
+        vaultName: settingsQuery.data?.obsidian?.vault_name,
+        saveMode: settingsQuery.data?.obsidian?.save_mode
       });
       setHasUnsavedCapture(false);
-      setToast("Note copied. Opening Obsidian");
+      setToast(server ? "Saved on server at: " + (savedPath || "") : "Note copied. Opening Obsidian");
     } catch (caught) {
       setToast(caught instanceof Error ? caught.message : "Could not open Obsidian");
     }

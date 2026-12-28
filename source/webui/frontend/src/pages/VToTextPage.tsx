@@ -25,7 +25,7 @@ import { uploadNoteMedia } from "../api/immich";
 import type { NoteMediaImage } from "../api/immich";
 import { chainWarningsFromPayload, useImportPostMutation } from "../api/postWeaver";
 import { clipHasNote, loadFullClipRequest, useCreateClipRequestMutation, useSaveClipRequestMutation, type ClipRequest } from "../api/clipRequests";
-import { useObsidianExportMutation } from "../api/obsidianExports";
+import { serverSaveMessage, useObsidianExportMutation } from "../api/obsidianExports";
 import { useSettingsQuery } from "../api/settings";
 import { fetchClipId, fetchWebArticleJob, startWebArticleJob } from "../api/webArticle";
 import type { WebArticleImage, WebArticleJob } from "../api/webArticle";
@@ -928,9 +928,9 @@ export function VToTextPage() {
       return;
     }
     try {
-      if (!isMobile) {
-        await exportObsidian.mutateAsync([current.id]);
-        setToast("Opening AirType to save to Obsidian");
+      if (!isMobile || settingsQuery.data?.obsidian?.save_mode === "server") {
+        const result = await exportObsidian.mutateAsync([current.id]);
+        setToast(result.mode === "server" ? serverSaveMessage(result) : "Opening AirType to save to Obsidian");
         return;
       }
       // Mobile: mark saved before opening Obsidian. obsidian:// switches away

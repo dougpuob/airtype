@@ -53,6 +53,8 @@ export type AppSettings = {
   obsidian?: {
     vault_name?: string;
     default_folder?: string;
+    save_mode?: "localapp" | "server";
+    server_vault_path?: string;
   };
   capture_post?: {
     ai_title_enabled?: boolean;

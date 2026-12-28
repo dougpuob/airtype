@@ -14,6 +14,7 @@ import RefreshIcon from "@mui/icons-material/Refresh";
 import RouteOutlinedIcon from "@mui/icons-material/RouteOutlined";
 import TuneOutlinedIcon from "@mui/icons-material/TuneOutlined";
 import { PasskeySettings } from "../components/auth/PasskeySettings";
+import { ObsidianSaveSettings } from "../components/obsidian/ObsidianSaveSettings";
 import {
   Alert,
   Box,
@@ -416,7 +417,11 @@ export function SettingsPage() {
                   </FieldGrid>
                   <PasskeySettings />
                 </SettingsSection>
-                <SettingsSection title="Obsidian" description="Where Save to Obsidian puts the draft.">
+                <SettingsSection title="Obsidian" description="Choose where Save all to Obsidian writes notes.">
+                  <ObsidianSaveSettings
+                    value={draft?.obsidian}
+                    onChange={(values) => updateSection("obsidian", values)}
+                  />
                   <FieldGrid>
                     <Grid size={{ xs: 12, sm: 6 }}>
                       <TextField

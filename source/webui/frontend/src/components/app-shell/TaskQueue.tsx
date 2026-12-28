@@ -1,9 +1,11 @@
 import CloseRoundedIcon from "@mui/icons-material/CloseRounded";
 import { Box, Button, Chip, IconButton, LinearProgress, Typography, useMediaQuery, useTheme } from "@mui/material";
+import { useQueryClient } from "@tanstack/react-query";
 import { useLocation, useNavigate } from "react-router-dom";
 import { useCancelClipRequestMutation, useDeleteClipRequestMutation, type ClipRequest } from "../../api/clipRequests";
-import { useObsidianExportMutation } from "../../api/obsidianExports";
+import { serverSaveMessage, useObsidianExportMutation } from "../../api/obsidianExports";
 import { clipHasNote } from "../../api/clipRequests";
+import { useSettingsQuery } from "../../api/settings";
 import { useClipRequestSelection } from "./ClipRequestContext";
 
 const statusLabel: Record<string, string> = {
@@ -76,12 +78,19 @@ export function TaskQueue({ onOpenRequest }: { onOpenRequest?: () => void } = {}
   const cancelClip = useCancelClipRequestMutation();
   const deleteClip = useDeleteClipRequestMutation();
   const exportObsidian = useObsidianExportMutation();
+  const queryClient = useQueryClient();
+  const settingsQuery = useSettingsQuery();
   const readyCount = requests.filter((item) => item.status === "completed" && clipHasNote(item)).length;
   const saving = exportObsidian.isPending;
 
   async function saveAllRequests() {
     try {
       const result = await exportObsidian.mutateAsync(undefined);
+      if (result.mode === "server") {
+        await queryClient.invalidateQueries({ queryKey: ["clip-requests"] });
+        window.alert(serverSaveMessage(result));
+        return;
+      }
       window.alert(`Opening AirType to save ${result.note_count} note${result.note_count === 1 ? "" : "s"} to Obsidian.`);
     } catch (error) {
       window.alert(`Save all failed: ${error instanceof Error ? error.message : String(error)}`);
@@ -112,7 +121,7 @@ export function TaskQueue({ onOpenRequest }: { onOpenRequest?: () => void } = {}
       >
         Not saved to Obsidian
       </Typography>
-      {!isMobile && readyCount > 0 ? (
+      {(!isMobile || settingsQuery.data?.obsidian?.save_mode === "server") && readyCount > 0 ? (
         <Button
           size="small"
           variant="contained"

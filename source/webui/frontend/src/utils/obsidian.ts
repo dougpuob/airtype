@@ -1,4 +1,5 @@
 import type { TranscriptionRecord, TranscriptSegment } from "../types/transcription";
+import { apiRequest } from "../api/client";
 import type { WovenPost } from "../types/postWeaver";
 import { yamlTagsFromAiTags } from "./aiTags";
 
@@ -124,12 +125,20 @@ export function buildTranscriptObsidianDraft(
 type ObsidianOpenOptions = {
   defaultFolder?: string;
   vaultName?: string;
+  saveMode?: "localapp" | "server";
 };
 
 export async function openObsidianDraft(
   draft: { noteTitle: string; note: string },
   options: ObsidianOpenOptions = {}
-) {
+): Promise<string | undefined> {
+  if (options.saveMode === "server") {
+    const result = await apiRequest<{ saved_files: { path: string }[] }>("/api/obsidian/draft", {
+      method: "POST",
+      body: JSON.stringify({ title: draft.noteTitle, markdown: draft.note })
+    });
+    return result.saved_files[0]?.path;
+  }
   const notePath = obsidianNotePath(options.defaultFolder || "", draft.noteTitle);
   await copyTextToClipboard(draft.note);
   // Full articles overflow macOS/Obsidian URI limits. Obsidian then reports

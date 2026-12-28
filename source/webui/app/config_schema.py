@@ -54,6 +54,8 @@ DEFAULT_APP_SETTINGS: Dict[str, Any] = {
     "obsidian": {
         "vault_name": "",
         "default_folder": "",
+        "save_mode": "localapp",
+        "server_vault_path": "/mnt/obsidian/airtype",
     },
     "capture_post": {
         "ai_title_enabled": True,
@@ -357,6 +359,13 @@ def normalize_app_settings(settings: Dict[str, Any]) -> Dict[str, Any]:
         or obsidian.get("default-folder")
         or ""
     ).strip().strip("/")
+
+    save_mode = str(obsidian.get("save_mode") or obsidian.get("save-mode") or "localapp").strip().lower()
+    obsidian["save_mode"] = save_mode if save_mode in ("localapp", "server") else "localapp"
+    obsidian["server_vault_path"] = (
+        str(obsidian.get("server_vault_path") or obsidian.get("server-vault-path") or "").strip()
+        or DEFAULT_APP_SETTINGS["obsidian"]["server_vault_path"]
+    )
 
     capture_post_input = _dict_value(normalized.get("capture_post"))
     capture_post = {
