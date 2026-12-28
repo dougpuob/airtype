@@ -46,7 +46,7 @@ import {
 } from "@mui/material";
 import type { ReactNode } from "react";
 import { useEffect, useMemo, useState } from "react";
-import { useSearchParams } from "react-router-dom";
+import { useLocation, useSearchParams } from "react-router-dom";
 import { ServiceLoginsSection } from "../components/service-logins/ServiceLoginsSection";
 import { apiRequest } from "../api/client";
 import { useSettingsQuery, useUpdateSettingsMutation } from "../api/settings";
@@ -207,6 +207,17 @@ export function SettingsPage() {
   const updateSettings = useUpdateSettingsMutation();
   const [draft, setDraft] = useState<AppSettings | null>(null);
   const [toast, setToast] = useState("");
+  const location = useLocation();
+  const settingsSection = searchParams.get("section");
+  const hasDraft = draft !== null;
+  useEffect(() => {
+    if (settingsSection === "obsidian" && category === "general" && hasDraft) {
+      const timer = window.setTimeout(() => {
+        document.getElementById("settings-obsidian")?.scrollIntoView({ behavior: "smooth", block: "start" });
+      }, 50);
+      return () => window.clearTimeout(timer);
+    }
+  }, [settingsSection, category, hasDraft, location.key]);
 
   useEffect(() => {
     if (settingsQuery.data) {
@@ -417,7 +428,7 @@ export function SettingsPage() {
                   </FieldGrid>
                   <PasskeySettings />
                 </SettingsSection>
-                <SettingsSection title="Obsidian" description="Choose where Save all to Obsidian writes notes.">
+                <SettingsSection id="settings-obsidian" title="Obsidian" description="Choose where Obsidian notes are saved.">
                   <ObsidianSaveSettings
                     value={draft?.obsidian}
                     onChange={(values) => updateSection("obsidian", values)}
@@ -1516,17 +1527,19 @@ function AsrOpenAiSection({
 }
 
 function SettingsSection({
+  id,
   title,
   description,
   children
 }: {
+  id?: string;
   title: string;
   description?: string;
   children: ReactNode;
 }) {
   return (
     <WorkspacePanel>
-      <Stack spacing={1.75} sx={settingsPanelSx}>
+      <Stack id={id} spacing={1.75} sx={settingsPanelSx}>
         <Box>
           <Typography variant="h3">{title}</Typography>
           {description ? (

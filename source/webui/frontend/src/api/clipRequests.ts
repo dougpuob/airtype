@@ -91,6 +91,7 @@ export type ClipRequest = {
   message: string;
   error: string;
   obsidian_save: "pending" | "complete" | string;
+  obsidian_save_error?: string;
   title: string;
   content?: string;
   polished_content?: string;

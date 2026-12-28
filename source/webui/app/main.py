@@ -2335,6 +2335,14 @@ def _release_failed_capture(request_id: str, url: str) -> None:
         append_service_log("webui", f"could not release failed capture: {error}")
 
 
+def _autosave_clip_to_obsidian(request_id: str) -> None:
+    try:
+        settings = _read_app_settings().get("obsidian") or {}
+        obsidian_server.autosave(request_id, settings)
+    except Exception as error:
+        append_service_log("webui", f"Obsidian auto-save failed for {request_id}: {error}")
+
+
 def _run_article_clip(request_id: str, url: str) -> None:
     try:
         with _llm_job(request_id):
@@ -2351,6 +2359,8 @@ def _run_article_clip(request_id: str, url: str) -> None:
                 error=str(error),
                 published=True,
             )
+    else:
+        _autosave_clip_to_obsidian(request_id)
 
 
 def _run_post_clip(request_id: str, url: str) -> None:
@@ -2377,6 +2387,8 @@ def _run_post_clip(request_id: str, url: str) -> None:
                 error=str(error),
                 published=True,
             )
+    else:
+        _autosave_clip_to_obsidian(request_id)
 
 
 @app.get("/api/clip-requests")
@@ -4937,6 +4949,7 @@ def _sync_voice_clip(job_id: str) -> None:
             sources=[source_url] if source_url else [],
             guid=guid,
         )
+        _autosave_clip_to_obsidian(clip_id)
     finally:
         _voice_publish_guard.discard(job_id)
 

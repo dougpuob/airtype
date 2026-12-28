@@ -249,6 +249,11 @@ export function TaskQueue({ onOpenRequest }: { onOpenRequest?: () => void } = {}
                     {clipExistingGuid(task)}
                   </Typography>
                 ) : null}
+                {task.status === "completed" && task.obsidian_save_error ? (
+                  <Typography variant="caption" color="error" sx={{ display: "block", mt: 0.5, overflowWrap: "anywhere" }}>
+                    {"Obsidian save failed: " + task.obsidian_save_error}
+                  </Typography>
+                ) : null}
                 {task.status === "failed" && task.error ? (
                   <Typography variant="caption" color="error" sx={{ display: "block", mt: 0.5 }}>
                     {task.error}

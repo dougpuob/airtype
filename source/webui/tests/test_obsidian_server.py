@@ -236,6 +236,121 @@ class ObsidianServerTests(unittest.TestCase):
         self.assertFalse((self.vault / "New").exists())
 
 
+    def test_subdirectory_mount_allows_save_and_browse(self) -> None:
+        mount_root = self.root / "mnt-obsidian"
+        mounted = mount_root / "airtype"
+        mounted.mkdir(parents=True)
+        (mounted / "2026").mkdir()
+        self.server(mounted)
+        with mock.patch.object(obsidian_server, "MOUNT_ROOT", mount_root), \
+             mock.patch.object(obsidian_server, "DEFAULT_SERVER_PATH", str(mounted)), \
+             mock.patch.object(obsidian_server.sys, "platform", "linux"), \
+             mock.patch.object(obsidian_server.os.path, "ismount", side_effect=lambda p: Path(p) == mounted):
+            self.assertIsNone(obsidian_server._mount_error(mounted))
+            self.assertIsNone(obsidian_server._mount_error(mounted / "2026"))
+            self.assertIsNotNone(obsidian_server._mount_error(mount_root))
+            self.assertIsNotNone(obsidian_server._mount_error(mount_root / "other"))
+            self.assertEqual(obsidian_server.prepare_directory(str(mounted)), mounted)
+
+            browsed = self.client.get("/api/obsidian/browse", params={"path": str(mounted)}).json()
+            self.assertIsNone(browsed["error"])
+            self.assertTrue(browsed["writable"])
+            self.assertEqual([d["name"] for d in browsed["directories"]], ["2026"])
+            self.assertEqual(browsed["roots"][0]["path"], str(mounted))
+
+            parent = self.client.get("/api/obsidian/browse", params={"path": str(mount_root)}).json()
+            self.assertIsNone(parent["error"])
+            self.assertFalse(parent["writable"])
+            self.assertEqual([d["name"] for d in parent["directories"]], ["airtype"])
+
+            request_id = self.note()
+            saved = self.client.post("/api/obsidian-exports", json={})
+            self.assertEqual(saved.status_code, 200, saved.text)
+            self.assertEqual(saved.json()["saved_dir"], str(mounted))
+            self.assertTrue((mounted / "2026-12-18T231020 Title text.md").is_file())
+            self.assertEqual((clip_requests.get(request_id) or {}).get("obsidian_save"), "complete")
+
+            with mock.patch.object(obsidian_server.os.path, "ismount", side_effect=lambda p: Path(p) == mount_root):
+                self.assertIsNone(obsidian_server._mount_error(mounted))
+
+    def _run_clip(self, kind: str = "article") -> str:
+        created = clip_requests.create(kind=kind, source=f"https://example.com/auto-{kind}")
+        request_id = created["id"]
+
+        def finish(rid, *args, **kwargs):
+            clip_requests.update(
+                rid, status="completed", note="# Automatic\n",
+                note_title="2026-12-28T145700 Automatic", title="Automatic", published=True,
+            )
+
+        with mock.patch.object(main.clip_pipeline, f"run_{kind}", side_effect=finish):
+            getattr(main, f"_run_{kind}_clip")(request_id, "https://example.com/auto")
+        return request_id
+
+    def test_server_mode_autosaves_completed_clips(self) -> None:
+        self.server()
+        for kind in ("article", "post"):
+            request_id = self._run_clip(kind)
+            record = clip_requests.get(request_id) or {}
+            self.assertEqual(record.get("status"), "completed")
+            self.assertEqual(record.get("obsidian_save"), "complete")
+            self.assertNotIn(request_id, {item["id"] for item in clip_requests.list_pending()})
+        self.assertEqual((self.vault / "2026-12-28T145700 Automatic.md").read_text(encoding="utf-8"), "# Automatic\n")
+
+    def test_server_mode_autosaves_completed_voice_clip(self) -> None:
+        self.server()
+        created = clip_requests.create(kind="voice", source="voice.wav")
+        request_id = created["id"]
+        job = {"clip_request_id": request_id, "status": "completed", "title": "Voice", "article": {"text": "Article"}, "ai_tags": "tag"}
+        with mock.patch.dict(main.transcription_jobs, {"job-auto": job}), \
+             mock.patch.object(main, "_record_data", return_value={}), \
+             mock.patch.object(main, "_record_transcript_text", return_value="Transcript"), \
+             mock.patch.object(main, "_voice_clip_source_text", return_value="Transcript"), \
+             mock.patch.object(main.clip_pipeline, "generate_ai_title", return_value="Voice"), \
+             mock.patch.object(main, "_source_url", return_value=""):
+            main._sync_voice_clip("job-auto")
+        record = clip_requests.get(request_id) or {}
+        self.assertEqual(record.get("status"), "completed")
+        self.assertEqual(record.get("obsidian_save"), "complete", record)
+        self.assertEqual(len(list(self.vault.glob("*.md"))), 1)
+
+    def test_autosave_failure_keeps_clip_pending_and_can_retry(self) -> None:
+        self.server()
+        with mock.patch.object(obsidian_server, "write_note", side_effect=PermissionError(13, "Permission denied")), \
+             mock.patch.object(obsidian_server, "append_service_log"):
+            request_id = self._run_clip("article")
+        record = clip_requests.get(request_id) or {}
+        self.assertEqual(record.get("status"), "completed")
+        self.assertEqual(record.get("obsidian_save"), "pending")
+        self.assertIn("Permission denied", record.get("obsidian_save_error", ""))
+        listed = self.client.get("/api/clip-requests").json()["requests"]
+        item = next(entry for entry in listed if entry["id"] == request_id)
+        self.assertIn("Permission denied", item["obsidian_save_error"])
+
+        retry = self.client.post("/api/obsidian-exports", json={})
+        self.assertEqual(retry.status_code, 200, retry.text)
+        self.assertEqual((clip_requests.get(request_id) or {}).get("obsidian_save"), "complete")
+
+    def test_autosave_missing_mount_keeps_clip_pending(self) -> None:
+        self.server()
+        with mock.patch.object(obsidian_server, "_mount_error", return_value="Obsidian is not mounted"), \
+             mock.patch.object(obsidian_server, "append_service_log"):
+            request_id = self._run_clip("post")
+        record = clip_requests.get(request_id) or {}
+        self.assertEqual(record.get("status"), "completed")
+        self.assertEqual(record.get("obsidian_save"), "pending")
+        self.assertEqual(record.get("obsidian_save_error"), "Obsidian is not mounted")
+
+    def test_localapp_mode_does_not_autosave(self) -> None:
+        self.set_obsidian({"save_mode": "localapp", "server_vault_path": str(self.vault)})
+        request_id = self._run_clip("article")
+        record = clip_requests.get(request_id) or {}
+        self.assertEqual(record.get("status"), "completed")
+        self.assertEqual(record.get("obsidian_save"), "pending")
+        self.assertFalse(record.get("obsidian_save_error"))
+        self.assertEqual(list(self.vault.iterdir()), [])
+
+
 if __name__ == "__main__":
     unittest.main()
 

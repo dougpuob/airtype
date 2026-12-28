@@ -2,6 +2,7 @@ import CircleIcon from "@mui/icons-material/Circle";
 import LogoutOutlinedIcon from "@mui/icons-material/LogoutOutlined";
 import MenuIcon from "@mui/icons-material/Menu";
 import { AppBar, Box, Button, ButtonBase, Chip, IconButton, Stack, Toolbar, Tooltip, Typography, useMediaQuery, useTheme } from "@mui/material";
+import { useNavigate } from "react-router-dom";
 import { useAuthStatusQuery, useLogoutMutation } from "../../api/auth";
 import { useSettingsQuery } from "../../api/settings";
 import { useLocalLlmHealthQuery, useWhisperServerStatusQuery } from "../../api/serviceStatus";
@@ -20,6 +21,12 @@ export function TopAppBar({ sidebarWidth, onMenuClick }: TopAppBarProps) {
   const authQuery = useAuthStatusQuery();
   const logout = useLogoutMutation();
   const settingsQuery = useSettingsQuery();
+  const navigate = useNavigate();
+  const obsidian = settingsQuery.data?.obsidian;
+  const obsidianServer = obsidian?.save_mode === "server";
+  const obsidianTarget = obsidianServer
+    ? "Server directory: " + (obsidian?.server_vault_path || "/mnt/obsidian/airtype")
+    : "Local App vault: " + (obsidian?.vault_name || "currently open vault") + (obsidian?.default_folder ? " / " + obsidian.default_folder : "");
   const whisperStatus = useWhisperServerStatusQuery();
   const llmHealth = useLocalLlmHealthQuery(settingsQuery.data);
   const asr = serviceChipState({
@@ -119,6 +126,19 @@ export function TopAppBar({ sidebarWidth, onMenuClick }: TopAppBarProps) {
             </span>
           </Tooltip>
         </Stack>
+        {settingsQuery.data ? (
+          <Tooltip title={obsidianTarget}>
+            <Chip
+              size="small"
+              clickable
+              variant="outlined"
+              color={obsidianServer ? "primary" : "default"}
+              label={obsidianServer ? "Obsidian: Server" : "Obsidian: Local App"}
+              onClick={() => requestLeave(() => navigate("/settings?section=obsidian"))}
+              sx={{ flexShrink: 0, borderRadius: 999 }}
+            />
+          </Tooltip>
+        ) : null}
         {authQuery.data?.enabled ? (
           compact ? (
             <Tooltip title="Sign out">

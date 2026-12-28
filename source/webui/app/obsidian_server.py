@@ -11,7 +11,9 @@ import threading
 from pathlib import Path
 from typing import Any, Optional
 
+from . import clip_requests
 from . import obsidian_exports
+from .service_log import append_service_log
 
 DEFAULT_SERVER_PATH = "/mnt/obsidian/airtype"
 MOUNT_ROOT = Path("/mnt/obsidian")
@@ -48,8 +50,15 @@ def _inside(path: Path, root: Path) -> bool:
 def _mount_error(path: Path) -> Optional[str]:
     """Do not write into the container's local disk when the NFS mount is missing."""
     if sys.platform.startswith("linux") and _inside(path, MOUNT_ROOT):
-        if not os.path.ismount(MOUNT_ROOT):
-            return f"{MOUNT_ROOT} is not mounted on the server"
+        # The whole Obsidian folder or only a subdirectory (such as airtype) may be mounted.
+        current = path
+        while True:
+            if os.path.ismount(current):
+                return None
+            if current == MOUNT_ROOT:
+                break
+            current = current.parent
+        return f"Obsidian is not mounted on the server for {path}"
     return None
 
 
@@ -73,8 +82,11 @@ def browse(value: Optional[str], settings: dict[str, Any]) -> dict[str, Any]:
             roots.append({"label": label, "path": root})
 
     try:
+        default_dir = Path(DEFAULT_SERVER_PATH)
+        if default_dir.is_dir() and not os.path.ismount(MOUNT_ROOT) and os.path.ismount(default_dir):
+            add_root("Obsidian mount", str(default_dir))
         if MOUNT_ROOT.is_dir():
-            add_root("Obsidian mount", str(MOUNT_ROOT))
+            add_root("Obsidian mount" if not roots else "Obsidian parent", str(MOUNT_ROOT))
     except OSError:
         pass
     try:
@@ -120,7 +132,15 @@ def browse(value: Optional[str], settings: dict[str, Any]) -> dict[str, Any]:
     except OSError as error:
         result["error"] = _error_text(path, error)
     if mount_error:
-        result["error"] = mount_error
+        # Allow browsing the ordinary parent folder when it contains mounted subfolders.
+        parent_of_mount = False
+        if path == MOUNT_ROOT:
+            try:
+                parent_of_mount = any(os.path.ismount(item["path"]) for item in result["directories"])
+            except OSError:
+                parent_of_mount = False
+        if not parent_of_mount:
+            result["error"] = mount_error
     return result
 
 
@@ -190,7 +210,14 @@ def save_all(settings: dict[str, Any], ids: Optional[list[str]] = None) -> dict[
         notes, note_ids = obsidian_exports._collect_notes(ids)
         if not notes:
             raise ValueError("No completed notes ready to export")
-        directory = prepare_directory(configured_path(settings))
+        try:
+            directory = prepare_directory(configured_path(settings))
+        except ValueError as error:
+            for request_id in note_ids:
+                record = clip_requests.get(request_id) or {}
+                if record.get("obsidian_save_error"):
+                    _record_save_error(request_id, str(error))
+            raise
         saved_files: list[dict[str, Any]] = []
         saved_ids: list[str] = []
         errors: list[dict[str, str]] = []
@@ -226,6 +253,41 @@ def save_all(settings: dict[str, Any], ids: Optional[list[str]] = None) -> dict[
             "skipped": skipped,
             "rejected": rejected,
         }
+
+
+def _record_save_error(request_id: str, message: str) -> None:
+    try:
+        record = clip_requests.get(request_id)
+        if record and record.get("status") == "completed" and record.get("obsidian_save") != "complete":
+            clip_requests.update(request_id, obsidian_save_error=message)
+    except Exception as error:
+        append_service_log("webui", f"could not record Obsidian save error for {request_id}: {error}")
+
+
+def autosave(request_id: str, settings: dict[str, Any]) -> None:
+    """Save a newly completed clip in server mode without failing the clip."""
+    try:
+        if str(settings.get("save_mode") or "localapp") != "server":
+            return
+        record = clip_requests.get(request_id) or {}
+        if record.get("status") != "completed" or record.get("obsidian_save") == "complete":
+            return
+        if not str(record.get("note") or "").strip():
+            _record_save_error(request_id, "Clip completed without an Obsidian note")
+            return
+        result = save_all(settings, ids=[request_id])
+        if result["ok"]:
+            return
+        details = [item["error"] for item in result["errors"]]
+        details.extend(f"Note was not marked saved: {item['reason']}" for item in result["rejected"])
+        message = "; ".join(details) or "Unknown error"
+    except Exception as error:
+        message = str(error) or type(error).__name__
+    _record_save_error(request_id, message)
+    try:
+        append_service_log("webui", f"Obsidian auto-save failed for {request_id}: {message}")
+    except Exception:
+        pass
 
 
 def save_draft(settings: dict[str, Any], title: str, markdown: str) -> dict[str, Any]:
