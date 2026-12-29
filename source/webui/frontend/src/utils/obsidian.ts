@@ -69,6 +69,12 @@ ${OBSIDIAN_SQNA_SCAFFOLD}
 
 ---
 
+# AI Research
+
+
+
+---
+
 # {{ORIGINAL_HEADING}}
 
 {{content}}

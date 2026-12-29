@@ -224,8 +224,33 @@ class ObsidianServerTests(unittest.TestCase):
         self.assertEqual(response.status_code, 200, response.text)
         path = Path(response.json()["saved_files"][0]["path"])
         self.assertEqual(path.parent, self.vault)
-        self.assertRegex(path.name, r"^\d{4}-\d{2}-\d{2}T\d{6} Draft\.md$")
+        self.assertRegex(path.name, r"^\d{4}-\d{2}-\d{2} T\d{4} Draft\.md$")
         self.assertEqual(path.read_text(encoding="utf-8"), "# Draft\n")
+
+    def test_save_draft_uses_date_and_minute_format(self) -> None:
+        from datetime import timedelta, timezone
+
+        self.server()
+        fixed = datetime(2026, 12, 29, 23, 20, 1, tzinfo=timezone(timedelta(hours=8)))
+
+        class FixedDatetime(datetime):
+            @classmethod
+            def now(cls, tz=None):
+                return fixed
+
+        cases = [
+            ("TITLE", "2026-12-29 T2320 TITLE.md"),
+            ("2026-12-29 TITLE", "2026-12-29 T2320 TITLE.md"),
+            ("2026-12-29 T0905 TITLE", "2026-12-29 T0905 TITLE.md"),
+            ("2026-12-18T231020 Legacy", "2026-12-18T231020 Legacy.md"),
+        ]
+        with mock.patch.object(obsidian_server, "datetime", FixedDatetime):
+            for title, expected in cases:
+                with self.subTest(title=title):
+                    response = self.client.post("/api/obsidian/draft", json={"title": title, "markdown": "# Draft\n"})
+                    self.assertEqual(response.status_code, 200, response.text)
+                    self.assertEqual(Path(response.json()["saved_files"][0]["path"]).name, expected)
+        self.assertEqual(len(list(self.vault.glob("*.md"))), 3)
 
     def test_missing_mount_prevents_writing_to_local_disk(self) -> None:
         with mock.patch.object(obsidian_server, "MOUNT_ROOT", self.vault), \

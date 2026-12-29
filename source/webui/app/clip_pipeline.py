@@ -467,6 +467,7 @@ def _note(
         f"---\n\n---\n\n# Title\n\n{title}\n\n---\n\n# Notes\n\n{notes_block}---\n\n"
         f"# SQNA\n\n- **🙋🏻‍♂️  ?**\n\t-  ↪ \n\t-  ↪ \n\t-  ↪ \n\n---\n\n"
         f"# AI Tags\n\n{ai_tags}\n\n---\n\n# AI Polished Article\n\n{polished}\n\n---\n\n"
+        f"# AI Research\n\n\n\n---\n\n"
         f"# {heading}\n\n{content}\n\n---\n\n"
     )
     if kind == "post":
@@ -488,7 +489,7 @@ def _date_parts() -> dict[str, str]:
     return {
         "date": day,
         "datetime": current.strftime("%Y-%m-%d %H:%M"),
-        "note_stamp": current.strftime("%Y-%m-%dT%H%M%S"),
+        "note_stamp": current.strftime("%Y-%m-%d T%H%M"),
     }
 
 

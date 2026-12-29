@@ -294,9 +294,10 @@ def save_draft(settings: dict[str, Any], title: str, markdown: str) -> dict[str,
     if not markdown.strip():
         raise ValueError("Note is empty")
     title = str(title or "").strip() or "Untitled"
-    if not re.match(r"^\d{4}-\d{2}-\d{2}T\d{6}(?: |$)", title):
+    # Accept the current prefix and the legacy prefix with seconds.
+    if not re.match(r"^\d{4}-\d{2}-\d{2}(?: T\d{4}|T\d{6})(?: |$)", title):
         title = re.sub(r"^\d{4}-\d{2}-\d{2}(?: |$)", "", title).strip() or "Untitled"
-        title = datetime.now().astimezone().strftime("%Y-%m-%dT%H%M%S") + " " + title
+        title = datetime.now().astimezone().strftime("%Y-%m-%d T%H%M") + " " + title
     directory = prepare_directory(configured_path(settings))
     try:
         path, reused = write_note(directory, title, markdown)

@@ -211,10 +211,10 @@ class RunPostExternalPagesTests(unittest.TestCase):
 
 
 class NoteTitleFormatTests(unittest.TestCase):
-    def test_note_title_has_date_and_time_to_seconds(self) -> None:
+    def test_note_title_has_date_and_time_to_minutes(self) -> None:
         from datetime import datetime, timezone, timedelta
 
-        fixed = datetime(2026, 12, 18, 23, 10, 20, tzinfo=timezone(timedelta(hours=8)))
+        fixed = datetime(2026, 12, 29, 23, 20, 1, tzinfo=timezone(timedelta(hours=8)))
 
         class FixedDatetime(datetime):
             @classmethod
@@ -224,7 +224,7 @@ class NoteTitleFormatTests(unittest.TestCase):
         with patch.object(clip_pipeline, "datetime", FixedDatetime):
             draft = clip_pipeline.build_draft(
                 kind="article",
-                title="Title text",
+                title="TITLE",
                 content="body",
                 polished="",
                 ai_tags="",
@@ -232,10 +232,36 @@ class NoteTitleFormatTests(unittest.TestCase):
                 guid="guid",
                 share_url="",
             )
-        self.assertEqual(draft["note_title"], "2026-12-18T231020 Title text")
-        self.assertEqual(draft["title"], "Title text")
-        self.assertIn("\n  - 2026-12-18\n", draft["note"])
-        self.assertEqual(draft["datetime"], "2026-12-18 23:10")
+        self.assertEqual(draft["note_title"], "2026-12-29 T2320 TITLE")
+        self.assertEqual(draft["title"], "TITLE")
+        self.assertIn("\n  - 2026-12-29\n", draft["note"])
+        self.assertEqual(draft["datetime"], "2026-12-29 23:20")
+        self.assertIn("\ndatetime: 2026-12-29 23:20\n", draft["note"])
+
+    def test_note_sections_include_empty_ai_research(self) -> None:
+        for kind, original in [("article", "Original Content"), ("post", "Original Content"), ("voice", "Original Transcript")]:
+            with self.subTest(kind=kind):
+                draft = clip_pipeline.build_draft(
+                    kind=kind,
+                    title="TITLE",
+                    content="original body",
+                    polished="polished body",
+                    ai_tags="#tag",
+                    sources=["https://example.com/page"],
+                    guid="guid",
+                    share_url="",
+                    notes="my notes",
+                )
+                headings = [line for line in draft["note"].splitlines() if line.startswith("# ")]
+                expected = ["# Title", "# Notes", "# SQNA", "# AI Tags", "# AI Polished Article", "# AI Research", f"# {original}"]
+                if kind == "post":
+                    expected.append("# Original External Content")
+                self.assertEqual(headings, expected)
+                self.assertIn(
+                    f"# AI Polished Article\n\npolished body\n\n---\n\n# AI Research\n\n\n\n---\n\n# {original}\n\noriginal body",
+                    draft["note"],
+                )
+
 
 if __name__ == "__main__":
     unittest.main()

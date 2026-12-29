@@ -78,6 +78,9 @@ export function ObsidianNotePreview({ draft, emptyMessage, polishedFallback, ori
         <PreviewSection title="AI Polished Article">
           <MarkdownPreviewText text={draft.polishedContent || polishedFallback} />
         </PreviewSection>
+        <PreviewSection title="AI Research">
+          <Box sx={{ height: 48 }} />
+        </PreviewSection>
         <PreviewSection title={originalTitle}>
           <MarkdownPreviewText text={draft.content} />
         </PreviewSection>
