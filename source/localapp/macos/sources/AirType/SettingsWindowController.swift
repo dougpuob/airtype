@@ -93,7 +93,7 @@ final class SettingsWindowController: NSObject, NSWindowDelegate, NSOutlineViewD
     private let remoteProtocolPopup = NSPopUpButton()
     private let remoteAPIKeyField = NSSecureTextField()
     private let remoteModelCombo = NSComboBox()
-    private let remotePromptField = NSTextField()
+    private let remotePromptField = MultilineSettingsEditor(placeholder: "Optional OpenAI transcription prompt", label: "Remote ASR Prompt", height: 54)
     private let remoteFetchButton = NSButton()
     private let remoteFetchNote = NSTextField(wrappingLabelWithString: "")
     private var remoteEngineActive = false
@@ -957,11 +957,6 @@ final class SettingsWindowController: NSObject, NSWindowDelegate, NSOutlineViewD
         remoteFetchButton.action = #selector(fetchRemoteModels)
         noteStyle(remoteFetchNote)
         let modelStack = vstack([hstack([remoteModelCombo, remoteFetchButton]), remoteFetchNote])
-        remotePromptField.usesSingleLineMode = false
-        remotePromptField.cell?.wraps = true
-        remotePromptField.cell?.isScrollable = false
-        styleEditableField(remotePromptField)
-        remotePromptField.placeholderString = "Optional OpenAI transcription prompt"
         remotePromptField.widthAnchor.constraint(equalToConstant: 480).isActive = true
         // ~3 visible lines (same density as LLM System Prompt, slightly shorter).
         remotePromptField.heightAnchor.constraint(equalToConstant: 54).isActive = true
@@ -988,7 +983,7 @@ final class SettingsWindowController: NSObject, NSWindowDelegate, NSOutlineViewD
             protocolName: selectedProtocol.rawValue,
             model: Self.trim(remoteModelCombo.stringValue),
             apiKey: Self.trim(remoteAPIKeyField.stringValue),
-            prompt: Self.trim(remotePromptField.stringValue)
+            prompt: Self.trim(remotePromptField.textView.string)
         )
     }
 
@@ -999,7 +994,7 @@ final class SettingsWindowController: NSObject, NSWindowDelegate, NSOutlineViewD
         remoteAPIKeyField.stringValue = profile.apiKey
         remoteModelCombo.removeAllItems()
         remoteModelCombo.stringValue = profile.model
-        remotePromptField.stringValue = profile.prompt
+        remotePromptField.setText(profile.prompt)
         remoteFetchNote.stringValue = ""
         remoteTestResult.stringValue = ""
     }
@@ -1024,7 +1019,7 @@ final class SettingsWindowController: NSObject, NSWindowDelegate, NSOutlineViewD
             model: Self.trim(remoteModelCombo.stringValue),
             apiKey: Self.trim(remoteAPIKeyField.stringValue),
             auth: config.webui.auth,
-            prompt: Self.trim(remotePromptField.stringValue)
+            prompt: Self.trim(remotePromptField.textView.string)
         )
     }
 
@@ -1705,14 +1700,10 @@ final class SettingsWindowController: NSObject, NSWindowDelegate, NSOutlineViewD
 
         // System prompt
         if let systemField = section.fields.first(where: { $0.key == "system" }) {
-            let text = NSTextField()
-            text.usesSingleLineMode = false
-            text.cell?.wraps = true
-            text.cell?.isScrollable = false
-            styleEditableField(text)
+            let text = MultilineSettingsEditor(placeholder: "", label: "LLM System Prompt", height: 64)
             text.widthAnchor.constraint(equalToConstant: fieldWidth).isActive = true
             text.heightAnchor.constraint(equalToConstant: 64).isActive = true
-            appendBinding(FieldBinding(descriptor: systemField, get: { text.stringValue }, set: { text.stringValue = $0 }))
+            appendBinding(FieldBinding(descriptor: systemField, get: { text.textView.string }, set: { text.setText($0) }))
             rows.append(row(label: "System Prompt", key: "system", control: text, comment: nil))
         }
 
@@ -2823,10 +2814,11 @@ private final class MultilineSettingsTextView: NSTextView {
 }
 
 private final class MultilineSettingsEditor: NSScrollView {
-    let textView = MultilineSettingsTextView(frame: NSRect(x: 0, y: 0, width: 480, height: 96))
+    let textView: MultilineSettingsTextView
 
-    init(placeholder: String) {
-        super.init(frame: NSRect(x: 0, y: 0, width: 480, height: 96))
+    init(placeholder: String, label: String = "Polish Prompt", height: CGFloat = 96) {
+        textView = MultilineSettingsTextView(frame: NSRect(x: 0, y: 0, width: 480, height: height))
+        super.init(frame: NSRect(x: 0, y: 0, width: 480, height: height))
         textView.placeholder = placeholder
         textView.isEditable = true
         textView.isSelectable = true
@@ -2842,11 +2834,11 @@ private final class MultilineSettingsEditor: NSScrollView {
         textView.isHorizontallyResizable = false
         textView.isVerticallyResizable = true
         textView.autoresizingMask = [.width]
-        textView.minSize = NSSize(width: 0, height: 96)
+        textView.minSize = NSSize(width: 0, height: height)
         textView.maxSize = NSSize(width: CGFloat.greatestFiniteMagnitude, height: CGFloat.greatestFiniteMagnitude)
         textView.textContainer?.containerSize = NSSize(width: 480, height: CGFloat.greatestFiniteMagnitude)
         textView.textContainer?.widthTracksTextView = true
-        textView.setAccessibilityLabel("Polish Prompt")
+        textView.setAccessibilityLabel(label)
 
         documentView = textView
         hasVerticalScroller = true
