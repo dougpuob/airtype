@@ -18,6 +18,7 @@ from __future__ import annotations
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timezone
 import hashlib
+import html
 import mimetypes
 import re
 import threading
@@ -616,6 +617,253 @@ def _fetch_591_sale(house_id: str, *, timeout_seconds: int = 60) -> str:
     return sale_591_markdown(payload, house_id=house_id)
 
 
+# --------------------------------------------------------------------------- #
+# X (Twitter) posts                                                            #
+# --------------------------------------------------------------------------- #
+
+# x.com / twitter.com status URLs. Query strings and fragments are ignored, and
+# /photo/N, /video/N suffixes are allowed.
+X_STATUS_PATTERN = re.compile(
+    r"^https?://(?:(?:www|mobile)\.)?(?:x|twitter)\.com/"
+    r"(?:i/web/status/|[A-Za-z0-9_]{1,20}/status/)(\d+)"
+    r"(?:/(?:photo|video)/\d+)?/?(?:[?#].*)?$",
+    re.IGNORECASE,
+)
+X_TITLE_MAX_CHARS = 80
+
+
+class XPostError(RuntimeError):
+    """Raised when an X post cannot be fetched through yt-dlp guest access."""
+
+
+def x_status_id(url: str) -> str:
+    """The status id in an X/Twitter post ``url``, or ""."""
+    match = X_STATUS_PATTERN.match((url or "").strip())
+    return match.group(1) if match else ""
+
+
+class _QuietYtdlpLogger:
+    def debug(self, _msg: str) -> None:
+        pass
+
+    info = warning = error = debug
+
+
+def _fetch_x_tweet_json(tweet_id: str, *, timeout_seconds: int = 60) -> dict:
+    """Raw ``TweetResultByRestId`` GraphQL JSON for ``tweet_id`` via yt-dlp.
+
+    yt-dlp's Twitter extractor talks to X's own GraphQL API with a guest token
+    (no login, no cookies). Its public info dict drops the long-form
+    ``note_tweet`` text, so the extractor's own GraphQL call is invoked directly
+    and its unconverted response returned. This avoids ``--write-pages`` temp
+    files and subclass monkeypatching; ``_call_graphql_api`` is semi-private, so
+    a yt-dlp update that renames it surfaces as a clear XPostError.
+    """
+    try:
+        import yt_dlp
+        from yt_dlp.extractor.twitter import TwitterIE
+    except ImportError as error:
+        raise XPostError(
+            "The X post could not be fetched via yt-dlp guest access: yt-dlp is not installed."
+        ) from error
+    options = {
+        "quiet": True,
+        "no_warnings": True,
+        "skip_download": True,
+        "noplaylist": True,
+        "socket_timeout": timeout_seconds,
+        "logger": _QuietYtdlpLogger(),
+    }
+    try:
+        with yt_dlp.YoutubeDL(options) as ydl:
+            extractor = TwitterIE(ydl)
+            call = getattr(extractor, "_call_graphql_api", None)
+            endpoint = getattr(TwitterIE, "_GRAPHQL_ENDPOINT", "")
+            if not callable(call) or not endpoint:
+                raise XPostError(
+                    "The X post could not be fetched via yt-dlp guest access: this yt-dlp version "
+                    f"({getattr(yt_dlp, '__version__', '?')}) no longer exposes the Twitter GraphQL call."
+                )
+            data = call(endpoint, tweet_id)
+    except XPostError:
+        raise
+    except Exception as error:  # noqa: BLE001 - yt-dlp raises many error types
+        reason = " ".join(str(error).replace("ERROR: ", "").split()) or type(error).__name__
+        raise XPostError(
+            f"The X post {tweet_id} could not be fetched via yt-dlp guest access: {reason}"
+        ) from error
+    if not isinstance(data, dict) or not data:
+        raise XPostError(
+            f"The X post {tweet_id} could not be fetched via yt-dlp guest access: X returned no tweet data."
+        )
+    return data
+
+
+def _x_unwrap(result: Any) -> dict:
+    if not isinstance(result, dict):
+        return {}
+    if result.get("__typename") == "TweetWithVisibilityResults" and isinstance(result.get("tweet"), dict):
+        return result["tweet"]
+    return result
+
+
+def _x_user(result: dict) -> tuple[str, str]:
+    user = ((result.get("core") or {}).get("user_results") or {}).get("result") or {}
+    legacy = user.get("legacy") or {}
+    core = user.get("core") or {}
+    name = html.unescape(str(legacy.get("name") or core.get("name") or "")).strip()
+    handle = str(legacy.get("screen_name") or core.get("screen_name") or "").strip()
+    return name, handle
+
+
+def _x_note(result: dict) -> dict:
+    note = ((result.get("note_tweet") or {}).get("note_tweet_results") or {}).get("result") or {}
+    return note if isinstance(note, dict) else {}
+
+
+def _x_text_and_urls(result: dict) -> tuple[str, list[dict]]:
+    """Full post text (long-form note_tweet when present) and its URL entities."""
+    import html as html_module
+
+    legacy = result.get("legacy") or {}
+    note = _x_note(result)
+    if str(note.get("text") or "").strip():
+        text = str(note.get("text"))
+        urls = list((note.get("entity_set") or {}).get("urls") or [])
+        urls += list((legacy.get("entities") or {}).get("urls") or [])
+    else:
+        text = str(legacy.get("full_text") or legacy.get("text") or "")
+        urls = list((legacy.get("entities") or {}).get("urls") or [])
+    return html_module.unescape(text).replace("\r\n", "\n"), [u for u in urls if isinstance(u, dict)]
+
+
+def _x_media(result: dict) -> list[dict]:
+    legacy = result.get("legacy") or {}
+    media = (legacy.get("extended_entities") or {}).get("media") or (legacy.get("entities") or {}).get("media") or []
+    return [m for m in media if isinstance(m, dict)]
+
+
+def _x_expand_text(text: str, urls: list[dict], media: list[dict]) -> tuple[str, int]:
+    """Expand t.co links and drop trailing media t.co links. Returns (text, expanded count)."""
+    media_links = {str(m.get("url") or "") for m in media if m.get("url")}
+    text = text.rstrip()
+    # Legacy short posts end with the media t.co link; note text may end with "…".
+    # Only the final link is examined each round, so a content link just
+    # before the media link is kept (and expanded below).
+    trailing = re.compile(r"\s*(https?://t\.co/\w+)\s*…?\s*$")
+    while True:
+        match = trailing.search(text)
+        if not match or match.group(1) not in media_links:
+            break
+        text = text[: match.start()].rstrip()
+    expanded = 0
+    for item in urls:
+        short = str(item.get("url") or "")
+        target = str(item.get("expanded_url") or "").strip()
+        if short and target and short in text and short not in media_links:
+            count = text.count(short)
+            text = text.replace(short, target)
+            expanded += count
+    return text.strip(), expanded
+
+
+def _x_date(result: dict) -> str:
+    from datetime import timedelta
+
+    raw = str((result.get("legacy") or {}).get("created_at") or "")
+    try:
+        stamp = datetime.strptime(raw, "%a %b %d %H:%M:%S %z %Y")
+    except ValueError:
+        return raw
+    return stamp.astimezone(timezone(timedelta(hours=8))).strftime("%Y-%m-%d %H:%M (UTC+8)")
+
+
+def _x_quote_block(result: dict) -> str:
+    quoted = _x_unwrap((result.get("quoted_status_result") or {}).get("result"))
+    if not quoted or not quoted.get("legacy"):
+        return ""
+    text, urls = _x_text_and_urls(quoted)
+    text, _ = _x_expand_text(text, urls, _x_media(quoted))
+    if not text:
+        return ""
+    name, handle = _x_user(quoted)
+    who = " ".join(part for part in (name, f"(@{handle})" if handle else "") if part)
+    head = f"> Quoted post from {who}:" if who else "> Quoted post:"
+    body = "\n".join(f"> {line}" if line else ">" for line in text.split("\n"))
+    return f"{head}\n>\n{body}"
+
+
+def x_post_markdown(payload: dict, *, tweet_id: str = "") -> str:
+    """Render a ``TweetResultByRestId`` GraphQL response as Markdown."""
+    result = _x_unwrap(((payload or {}).get("tweetResult") or {}).get("result"))
+    typename = str(result.get("__typename") or "")
+    if "tombstone" in result:
+        cause = str(((result.get("tombstone") or {}).get("text") or {}).get("text") or "").strip()
+        raise XPostError(
+            f"The X post {tweet_id} could not be fetched via yt-dlp guest access: "
+            f"X says: {cause or 'this post is unavailable'}"
+        )
+    if typename == "TweetUnavailable" or not result:
+        reason = str(result.get("reason") or "").strip()
+        raise XPostError(
+            f"The X post {tweet_id} could not be fetched via yt-dlp guest access: "
+            f"{reason or 'X returned no tweet data'} (the post may be deleted, protected, or login-only)."
+        )
+    # A retweet URL resolves to the retweet wrapper; show the original post.
+    retweeted = _x_unwrap(((result.get("legacy") or {}).get("retweeted_status_result") or {}).get("result"))
+    if retweeted.get("legacy"):
+        result = retweeted
+
+    text, urls = _x_text_and_urls(result)
+    media = _x_media(result)
+    text, _expanded = _x_expand_text(text, urls, media)
+    name, handle = _x_user(result)
+    status_id = str(result.get("rest_id") or (result.get("legacy") or {}).get("id_str") or tweet_id)
+    post_url = f"https://x.com/{handle or 'i'}/status/{status_id}"
+
+    first_line = next((line.strip() for line in text.splitlines() if line.strip()), "")
+    if len(first_line) > X_TITLE_MAX_CHARS:
+        first_line = first_line[:X_TITLE_MAX_CHARS].rstrip() + "…"
+    title = first_line or (f"{name or handle} on X" if (name or handle) else f"X post {status_id}")
+    if not text and not media:
+        raise XPostError(
+            f"The X post {tweet_id} could not be fetched via yt-dlp guest access: the post has no text or media."
+        )
+
+    lines: list[str] = [f"# {title}", ""]
+    author = " ".join(part for part in (name, f"(@{handle})" if handle else "") if part)
+    if author:
+        lines.append(f"- Author: {author}")
+    date = _x_date(result)
+    if date:
+        lines.append(f"- Posted: {date}")
+    lines.append(f"- Post: {post_url}")
+    lines.append("")
+    if text:
+        lines.extend([text, ""])
+    quote = _x_quote_block(result)
+    if quote:
+        lines.extend([quote, ""])
+    for item in media:
+        kind = str(item.get("type") or "photo")
+        image = str(item.get("media_url_https") or item.get("media_url") or "")
+        if kind == "photo":
+            if image:
+                lines.extend([f"![]({image})", ""])
+            continue
+        label = "GIF" if kind == "animated_gif" else "Video"
+        if image:
+            lines.extend([f"![{label} thumbnail]({image})", ""])
+        link = str(item.get("expanded_url") or "") or post_url
+        lines.extend([f"[{label} on X]({link})", ""])
+    return "\n".join(lines).strip() + "\n"
+
+
+def _fetch_x_post(tweet_id: str, *, timeout_seconds: int = 60) -> str:
+    payload = _fetch_x_tweet_json(tweet_id, timeout_seconds=timeout_seconds)
+    return x_post_markdown(payload, tweet_id=tweet_id)
+
+
 def html_to_markdown(html: str, *, url: str = "") -> str:
     """Turn page HTML into article Markdown, including images and links."""
     try:
@@ -656,6 +904,7 @@ def fetch_markdown(url: str, *, api_key: str = "", timeout_seconds: int = 60) ->
     ``api_key`` is ignored. It remains in the signature so older callers keep
     working after the md.genedai.me extractor was replaced. 104 job pages and
     591 sale listings are fetched from their JSON APIs instead of the HTML shell.
+    X posts are fetched through yt-dlp's Twitter extractor (X GraphQL, guest access).
     """
     del api_key
     job_id = job_104_id(url)
@@ -664,6 +913,9 @@ def fetch_markdown(url: str, *, api_key: str = "", timeout_seconds: int = 60) ->
     house_id = sale_591_id(url)
     if house_id:
         return _fetch_591_sale(house_id, timeout_seconds=timeout_seconds)
+    tweet_id = x_status_id(url)
+    if tweet_id:
+        return _fetch_x_post(tweet_id, timeout_seconds=timeout_seconds)
     html = fetch_html(url, timeout_seconds=timeout_seconds)
     return html_to_markdown(html, url=url)
 

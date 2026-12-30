@@ -1,0 +1,196 @@
+{
+ "tweetResult": {
+  "result": {
+   "__typename": "Tweet",
+   "core": {
+    "user_results": {
+     "result": {
+      "__typename": "User",
+      "has_graduated_access": true,
+      "has_nft_avatar": false,
+      "id": "VXNlcjoyMDc0MTAzOTUzMDcyMjM0NDk2",
+      "is_blue_verified": true,
+      "legacy": {
+       "created_at": "Mon Jul 06 12:12:05 +0000 2026",
+       "name": "急急国王",
+       "screen_name": "libhhv"
+      },
+      "profile_image_shape": "Circle",
+      "rest_id": "2074103953072234496",
+      "super_follow_eligible": false,
+      "super_followed_by": false,
+      "super_following": false
+     }
+    }
+   },
+   "legacy": {
+    "bookmark_count": 4545,
+    "bookmarked": false,
+    "conversation_id_str": "2137916304212574469",
+    "created_at": "Tue Dec 29 14:19:02 +0000 2026",
+    "display_text_range": [
+     0,
+     166
+    ],
+    "extended_entities": {
+     "media": [
+      {
+       "additional_media_info": {
+        "monetizable": false
+       },
+       "display_url": "pic.x.com/dhkWtb3EgB",
+       "expanded_url": "https://x.com/libhhv/status/2137916304212574469/video/1",
+       "id_str": "2137916224462065664",
+       "indices": [
+        167,
+        190
+       ],
+       "media_key": "13_2137916224462065664",
+       "media_url_https": "https://pbs.twimg.com/amplify_video_thumb/2137916224462065664/img/jvBu7PxtpruEozZe.jpg",
+       "type": "video",
+       "url": "https://t.co/dhkWtb3EgB",
+       "video_info": {
+        "aspect_ratio": [
+         8,
+         5
+        ],
+        "duration_millis": 28080,
+        "variants": [
+         {
+          "content_type": "application/x-mpegURL",
+          "url": "https://video.twimg.com/amplify_video/2137916224462065664/pl/jRxJhOCrXUM4vWWB.m3u8?tag=29&v=cfc"
+         }
+        ]
+       }
+      }
+     ]
+    },
+    "favorite_count": 2962,
+    "favorited": false,
+    "full_text": "卧槽！！土豆姐（@poteto）居然把她通宵跑「软件工厂」的完整配置公开了！🤯\n\n整整 7 个步骤，附带 7 个开源仓库，连 Agent 怎么分工、怎么验收、怎么防止反复犯错，全都给你拆明白了！\n\n最夸张的是她们团队的数据：\n\n📈 6 月到 10 月，月合并 PR 从 809 涨到 10,926！\n📈 参与开发人数从 15 人涨到 https://t.co/dhkWtb3EgB",
+    "id_str": "2137916304212574469",
+    "is_quote_status": false,
+    "lang": "zh",
+    "possibly_sensitive": false,
+    "possibly_sensitive_editable": true,
+    "quote_count": 23,
+    "reply_count": 122,
+    "retweet_count": 390,
+    "retweeted": false,
+    "user_id_str": "2074103953072234496"
+   },
+   "note_tweet": {
+    "is_expandable": true,
+    "note_tweet_results": {
+     "result": {
+      "entity_set": {
+       "hashtags": [],
+       "symbols": [],
+       "urls": [
+        {
+         "display_url": "github.com/poteto/noodle",
+         "expanded_url": "http://github.com/poteto/noodle",
+         "indices": [
+          522,
+          545
+         ],
+         "url": "https://t.co/3GuvurBPEW"
+        },
+        {
+         "display_url": "github.com/cursor/plugins",
+         "expanded_url": "http://github.com/cursor/plugins",
+         "indices": [
+          606,
+          629
+         ],
+         "url": "https://t.co/ONfJVQOBbE"
+        },
+        {
+         "display_url": "github.com/poteto/how",
+         "expanded_url": "http://github.com/poteto/how",
+         "indices": [
+          764,
+          787
+         ],
+         "url": "https://t.co/Z4sMUovCwO"
+        },
+        {
+         "display_url": "github.com/poteto/verific",
+         "expanded_url": "http://github.com/poteto/verific",
+         "indices": [
+          949,
+          972
+         ],
+         "url": "https://t.co/E9jt0c3sSC"
+        },
+        {
+         "display_url": "github.com/microsoft/play",
+         "expanded_url": "http://github.com/microsoft/play",
+         "indices": [
+          1012,
+          1035
+         ],
+         "url": "https://t.co/MqatuOzpZb"
+        },
+        {
+         "display_url": "github.com/antithesishq/b",
+         "expanded_url": "http://github.com/antithesishq/b",
+         "indices": [
+          1066,
+          1089
+         ],
+         "url": "https://t.co/cYQc9NJT19"
+        },
+        {
+         "display_url": "github.com/poteto/brainma",
+         "expanded_url": "http://github.com/poteto/brainma",
+         "indices": [
+          1366,
+          1389
+         ],
+         "url": "https://t.co/E3rIaSn64U"
+        },
+        {
+         "display_url": "x.com/0xCodez/status",
+         "expanded_url": "http://x.com/0xCodez/status",
+         "indices": [
+          1976,
+          1999
+         ],
+         "url": "https://t.co/7g44maCbUP"
+        },
+        {
+         "display_url": "github.com/poteto/brainma",
+         "expanded_url": "http://github.com/poteto/brainma",
+         "indices": [
+          2002,
+          2025
+         ],
+         "url": "https://t.co/E3rIaSn64U"
+        }
+       ],
+       "user_mentions": [
+        {
+         "id_str": "2832427459",
+         "indices": [
+          8,
+          15
+         ],
+         "name": "lauren",
+         "screen_name": "poteto"
+        }
+       ]
+      },
+      "id": "Tm90ZVR3ZWV0OjIxMzc5MTYzMDM5MzU3NDYwNTA=",
+      "text": "卧槽！！土豆姐（@poteto）居然把她通宵跑「软件工厂」的完整配置公开了！🤯\n\n整整 7 个步骤，附带 7 个开源仓库，连 Agent 怎么分工、怎么验收、怎么防止反复犯错，全都给你拆明白了！\n\n最夸张的是她们团队的数据：\n\n📈 6 月到 10 月，月合并 PR 从 809 涨到 10,926！\n📈 参与开发人数从 15 人涨到 227 人！\n📈 土豆姐个人一个月合并 3,127 个 PR，回滚率约 1/200！\n\n这套玩法的核心就一句话：\n\n别让 Agent 只会写代码，要让它们组成一支能自主运转的软件团队！\n\n01｜先找到真正的瓶颈\n\n很多时候，慢的根本不是 Agent，而是人类：\n\n▪️ 需求每天重复解释。\n▪️ PR 堆积，审核不过来。\n▪️ Agent 说改好了，实际按钮根本点不动。\n▪️ 电脑一关，所有任务全部停摆。\n\n02｜搭建组织架构：一个主管 + 多个专职 Bot\n\n不要让一个 Agent 包办所有工作。\n\n土豆姐的做法是：\n一个不写代码的主管 Bot 负责派活，其他 Bot 分别负责用户反馈、开发、验证和清理。\n\n她的主管 Bot 叫 Matcha，只负责协调，不亲自写代码。\n\n想在终端复刻这套玩法：\n🔗 https://t.co/3GuvurBPEW\n\n03｜给 Agent 装上完整技能包\n\n这套工作流的核心技能包：pstack，包含 60 个免费 Skill。\n\n🔗 https://t.co/ONfJVQOBbE…\n\n优先安装三个：\n\n▪️ /setup-pstack：选择模型、设置预算。\n▪️ /poteto-mode：内置 22 套实战工作流。\n▪️ /make-bot-ui：制作带按钮的界面，随时唤醒 Bot。\n\n面对陌生的老代码，先用 how 搞清楚逻辑再修改：\n\n🔗 https://t.co/Z4sMUovCwO\n\n04｜最重要的一步：验证！无证不合！\n\n很多人只关心 Agent 能不能写代码，却忽略了最重要的验收环节。\n\n土豆姐把工作流拆成五个状态：\n\n待规划 → 开发中 → 验证中 → 等待审批 → 已合并。\n\n这里才是 Token 消耗的大头。\n\n配套工具直接抄：\n\n▪️ Verific：列出用户在应用里能执行的操作。\n🔗 https://t.co/E9jt0c3sSC…\n\n▪️ Playwright：让 Agent 自动操作应用、录制视频。\n🔗 https://t.co/MqatuOzpZb…\n\n▪️ Bombadil：专门负责找茬、破坏性测试。\n🔗 https://t.co/cYQc9NJT19…\n\n最后你不需要逐行检查代码，看一段操作录屏，就能直观判断功能是否正常。\n\n05｜把犯过的错变成永久规则\n\n土豆姐曾经踩过一个大坑：\n\n一个定时器的错误修复方案，5 周后竟然被 Agent 复制到了 183 个定时器里！\n\n原因很简单：代码库里留下什么，Agent 就可能继续模仿什么。\n\n她的解决方案：\n\n修复 Bug → 删除错误示例 → 写入规则 → 防止再次发生。\n\n团队的 Lint 规则从 7 条增加到 167 条，代码注释则从 65,824 条减少到 1,227 条。\n\n无法写成静态规则的经验，就交给 brainmaxxing：\n\n🔗 https://t.co/E3rIaSn64U…\n\n06｜开启夜班模式：睡觉也能让 Agent 干活\n\n土豆姐甚至公开了自己的夜间任务指令：\n\n\"/poteto-mode i'm going to bed. land the stack even if ci flakes. i want everything merged by morning.\"\n\n翻译一下：\n\n我要睡觉了，继续处理这批任务，即使 CI 偶尔失败，也要尽可能在早上之前完成合并。\n\n但前提是必须设置安全边界：\n\n🔒 登录和支付功能必须经过人工批准。\n🔒 一个 Bug 只允许提交一个 PR。\n🔒 没有录屏验证，绝对不能合并。\n\n千万别跳过前面的验证和规则建设，直接让 Agent 通宵写代码。\n\n否则第二天醒来，迎接你的可能不是成果，而是一堆垃圾代码。😂\n\n07｜最后看看实际战绩\n\n土豆姐分享的团队数据（6 月至 10 月）：\n\n📊 月合并 PR：809 → 10,926\n📊 参与开发人数：15 → 227\n📊 个人月合并 PR：685 → 3,127\n📊 回滚率：约 1/200\n\n这才是 Agent 真正值得期待的方向：\n\n不是让 AI 帮你多写几行代码，而是让 AI 接管一整套工作流程。\n\n建议先收藏这 7 个仓库，按照分工、验证、规则、自动化的顺序搭建。\n\n先把质量控制做好，再让 Agent 通宵替你干活！🔥\n\n原帖完整配置：\n↗ https://t.co/7g44maCbUP\n🔗 https://t.co/E3rIaSn64U…"
+     }
+    }
+   },
+   "rest_id": "2137916304212574469",
+   "views": {
+    "count": "247225",
+    "state": "EnabledWithCount"
+   }
+  }
+ }
+}
