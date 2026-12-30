@@ -703,6 +703,12 @@ class LocalChatRequest(LocalModelsRequest):
     enable_thinking: bool = False
     thinking_budget: Optional[int] = None
     step: str = ""
+    # Optional sampling knobs copied from the llm-server profile (e.g. oMLX).
+    top_p: Optional[float] = None
+    top_k: Optional[int] = None
+    min_p: Optional[float] = None
+    presence_penalty: Optional[float] = None
+    repetition_penalty: Optional[float] = None
 
 
 class AppSettingsRequest(BaseModel):
@@ -4365,6 +4371,52 @@ def _step_route_label(step: str) -> str:
         return "LLM"
 
 
+
+_SAMPLING_FIELDS = ("top_p", "top_k", "min_p", "presence_penalty", "repetition_penalty")
+
+
+def _profile_sampling(profile: Dict[str, Any]) -> Dict[str, Any]:
+    """Sampling knobs set on an llm-server profile; missing or invalid values are skipped."""
+    values: Dict[str, Any] = {}
+    if not isinstance(profile, dict):
+        return values
+    for field in _SAMPLING_FIELDS:
+        raw = profile.get(field)
+        if raw is None or raw == "":
+            continue
+        try:
+            values[field] = int(raw) if field == "top_k" else float(raw)
+        except (TypeError, ValueError):
+            continue
+    return values
+
+
+def _sampling_payload(request: LocalChatRequest) -> Dict[str, Any]:
+    return {
+        field: getattr(request, field)
+        for field in _SAMPLING_FIELDS
+        if getattr(request, field) is not None
+    }
+
+
+def _request_with_profile_sampling(
+    request: LocalChatRequest, route: Dict[str, Any]
+) -> LocalChatRequest:
+    """Fill unset sampling knobs from the local llm-server profile used for this step."""
+    profile: Dict[str, Any] = {}
+    if str(route.get("type") or "") == ai_routes.LOCAL_ROUTE_TYPE and route.get("name"):
+        profile = route
+    else:
+        settings = _read_app_settings()
+        llm = settings.get("llm", {}) if isinstance(settings.get("llm"), dict) else {}
+        profile = llm
+    updates = {
+        field: value
+        for field, value in _profile_sampling(profile).items()
+        if getattr(request, field) is None
+    }
+    return request.model_copy(update=updates) if updates else request
+
 def _request_for_local_route(request: LocalChatRequest, server: Dict[str, Any]) -> LocalChatRequest:
     """Point a request at a non-default local server bound to its step."""
     model = str(server.get("selected_model") or server.get("model") or "").strip()
@@ -4380,6 +4432,7 @@ def _request_for_local_route(request: LocalChatRequest, server: Dict[str, Any]) 
             "api_key": str(server.get("api_key") or "") or None,
             "model": model,
             "disable_thinking": bool(server.get("disable_thinking")),
+            **_profile_sampling(server),
         }
     )
 
@@ -4401,6 +4454,7 @@ def _local_chat_response(request: LocalChatRequest) -> str:
             return cli_text
     elif route.get("name"):
         request = _request_for_local_route(request, route)
+    request = _request_with_profile_sampling(request, route)
     with _llm_lock:
         request = _request_with_thinking_step(request)
         started = time.monotonic()
@@ -4592,6 +4646,7 @@ def _local_chat_completion(request: LocalChatRequest) -> tuple[str, Dict[str, An
         "messages": _llm_messages(request.system, request.prompt),
         "temperature": request.temperature,
         **({"n_ctx": _request_context_length(request)} if request.provider == "llama.cpp" else {}),
+        **_sampling_payload(request),
     }
     _apply_thinking_payload(payload_body, request)
     payload = _http_json(
