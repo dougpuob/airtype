@@ -152,7 +152,7 @@ final class SettingsWindowController: NSObject, NSWindowDelegate, NSOutlineViewD
     private let recordingLLMPolishCheckbox = NSButton(checkboxWithTitle: "", target: nil, action: nil)
     private let recordingLLMPolishProfilePopup = NSPopUpButton()
     private let recordingLLMPolishProfileNote = NSTextField(wrappingLabelWithString: "")
-    private let recordingLLMPolishPromptField = NSTextField()
+    private let recordingLLMPolishPromptField = MultilineSettingsEditor(placeholder: "Empty = built-in default")
     private let recordingArabicNumeralsCheckbox = NSButton(checkboxWithTitle: "", target: nil, action: nil)
     private let recordingTaiwanPhrasesCheckbox = NSButton(checkboxWithTitle: "", target: nil, action: nil)
     private let recordingStripLanguageTagsCheckbox = NSButton(checkboxWithTitle: "", target: nil, action: nil)
@@ -766,7 +766,7 @@ final class SettingsWindowController: NSObject, NSWindowDelegate, NSOutlineViewD
         _ = comment
         let stack = NSStackView(views: [name, right])
         stack.orientation = .horizontal
-        stack.alignment = .firstBaseline
+        stack.alignment = control is MultilineSettingsEditor ? .top : .firstBaseline
         stack.spacing = 8
         return stack
     }
@@ -1971,19 +1971,14 @@ final class SettingsWindowController: NSObject, NSWindowDelegate, NSOutlineViewD
         }
         let llmPolishProfileControl = vstack([recordingLLMPolishProfilePopup, recordingLLMPolishProfileNote], spacing: 2)
         let llmPolishProfileRow = row(label: "Polish Profile", key: "llm_polish_profile", control: llmPolishProfileControl, comment: nil)
-        recordingLLMPolishPromptField.usesSingleLineMode = false
-        recordingLLMPolishPromptField.cell?.wraps = true
-        recordingLLMPolishPromptField.cell?.isScrollable = false
-        styleEditableField(recordingLLMPolishPromptField)
-        recordingLLMPolishPromptField.placeholderString = "Empty = built-in default"
         recordingLLMPolishPromptField.widthAnchor.constraint(equalToConstant: 480).isActive = true
         // ~5 visible lines so the long polish default remains editable at a glance.
         recordingLLMPolishPromptField.heightAnchor.constraint(equalToConstant: 96).isActive = true
         if let promptField = section.fields.first(where: { $0.key == "llm_polish_prompt" }) {
             sectionBindings.append(FieldBinding(
                 descriptor: promptField,
-                get: { [unowned self] in self.recordingLLMPolishPromptField.stringValue },
-                set: { [unowned self] in self.recordingLLMPolishPromptField.stringValue = $0 }
+                get: { [unowned self] in self.recordingLLMPolishPromptField.textView.string },
+                set: { [unowned self] in self.recordingLLMPolishPromptField.setText($0) }
             ))
         }
         let llmPolishPromptRow = row(label: "Polish Prompt", key: "llm_polish_prompt", control: recordingLLMPolishPromptField, comment: nil)
@@ -2709,6 +2704,17 @@ private final class FlippedView: NSView {
 /// The app is an accessory (no main menu), so route the standard editing shortcuts manually.
 private final class EditableWindow: NSWindow {
     override func performKeyEquivalent(with event: NSEvent) -> Bool {
+        // Return edits the multiline prompt instead of activating the default Save button.
+        if event.type == .keyDown,
+           (event.keyCode == 36 || event.keyCode == 76),
+           let editor = firstResponder as? MultilineSettingsTextView,
+           editor.isEditable {
+            let modifiers = event.modifierFlags.intersection([.command, .control, .option, .shift])
+            if modifiers.isEmpty || modifiers == .shift {
+                editor.keyDown(with: event)
+                return true
+            }
+        }
         let flags = event.modifierFlags.intersection(.deviceIndependentFlagsMask)
         if flags == .command || flags == [.command, .shift], let key = event.charactersIgnoringModifiers?.lowercased() {
             let action: Selector?
@@ -2769,5 +2775,106 @@ final class PaddedSecureTextFieldCell: NSSecureTextFieldCell {
     }
     override func select(withFrame rect: NSRect, in controlView: NSView, editor textObj: NSText, delegate: Any?, start selStart: Int, length selLength: Int) {
         super.select(withFrame: drawingRect(forBounds: rect), in: controlView, editor: textObj, delegate: delegate, start: selStart, length: selLength)
+    }
+}
+
+private final class MultilineSettingsTextView: NSTextView {
+    var placeholder = ""
+    private let editorUndoManager = UndoManager()
+
+    override var undoManager: UndoManager? { editorUndoManager }
+
+    override func draw(_ dirtyRect: NSRect) {
+        super.draw(dirtyRect)
+        if string.isEmpty && !hasMarkedText() {
+            let origin = NSPoint(x: textContainerInset.width + (textContainer?.lineFragmentPadding ?? 0),
+                                 y: textContainerInset.height)
+            (placeholder as NSString).draw(at: origin, withAttributes: [
+                .font: font ?? NSFont.systemFont(ofSize: 13),
+                .foregroundColor: NSColor.placeholderTextColor
+            ])
+        }
+    }
+
+    override func didChangeText() {
+        super.didChangeText()
+        needsDisplay = true
+    }
+
+    override func becomeFirstResponder() -> Bool {
+        let accepted = super.becomeFirstResponder()
+        if accepted { (enclosingScrollView as? MultilineSettingsEditor)?.setFocused(true) }
+        return accepted
+    }
+
+    override func resignFirstResponder() -> Bool {
+        let accepted = super.resignFirstResponder()
+        if accepted { (enclosingScrollView as? MultilineSettingsEditor)?.setFocused(false) }
+        return accepted
+    }
+
+    override func insertTab(_ sender: Any?) {
+        window?.selectNextKeyView(sender)
+    }
+
+    override func insertBacktab(_ sender: Any?) {
+        window?.selectPreviousKeyView(sender)
+    }
+}
+
+private final class MultilineSettingsEditor: NSScrollView {
+    let textView = MultilineSettingsTextView(frame: NSRect(x: 0, y: 0, width: 480, height: 96))
+
+    init(placeholder: String) {
+        super.init(frame: NSRect(x: 0, y: 0, width: 480, height: 96))
+        textView.placeholder = placeholder
+        textView.isEditable = true
+        textView.isSelectable = true
+        textView.isRichText = false
+        textView.importsGraphics = false
+        textView.allowsUndo = true
+        textView.font = SettingsWindowController.fieldFont
+        textView.textColor = .textColor
+        textView.backgroundColor = .textBackgroundColor
+        textView.insertionPointColor = .textColor
+        textView.drawsBackground = true
+        textView.textContainerInset = NSSize(width: 6, height: 4)
+        textView.isHorizontallyResizable = false
+        textView.isVerticallyResizable = true
+        textView.autoresizingMask = [.width]
+        textView.minSize = NSSize(width: 0, height: 96)
+        textView.maxSize = NSSize(width: CGFloat.greatestFiniteMagnitude, height: CGFloat.greatestFiniteMagnitude)
+        textView.textContainer?.containerSize = NSSize(width: 480, height: CGFloat.greatestFiniteMagnitude)
+        textView.textContainer?.widthTracksTextView = true
+        textView.setAccessibilityLabel("Polish Prompt")
+
+        documentView = textView
+        hasVerticalScroller = true
+        hasHorizontalScroller = false
+        autohidesScrollers = true
+        borderType = .noBorder
+        drawsBackground = true
+        backgroundColor = .textBackgroundColor
+        wantsLayer = true
+        layer?.masksToBounds = true
+        layer?.cornerRadius = 5
+        setFocused(false)
+    }
+
+    required init?(coder: NSCoder) {
+        fatalError("init(coder:) has not been implemented")
+    }
+
+    func setFocused(_ focused: Bool) {
+        layer?.borderWidth = focused ? 2 : 1
+        layer?.borderColor = (focused ? NSColor.keyboardFocusIndicatorColor : NSColor(calibratedWhite: 0.52, alpha: 1)).cgColor
+    }
+
+    func setText(_ value: String) {
+        guard textView.string != value else { return }
+        textView.string = value
+        textView.undoManager?.removeAllActions()
+        textView.setSelectedRange(NSRange(location: 0, length: 0))
+        textView.needsDisplay = true
     }
 }
