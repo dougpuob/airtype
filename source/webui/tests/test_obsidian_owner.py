@@ -100,10 +100,7 @@ class ObsidianOwnerTests(unittest.TestCase):
         self.assert_vault_owner(note)
         self.assertEqual(self.owners[existing], (0, 0))
 
-        expected = self.root / "expected"
-        fd = os.open(expected, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o644)
-        os.close(fd)
-        self.assertEqual(stat.S_IMODE(note.stat().st_mode), stat.S_IMODE(expected.stat().st_mode))
+        self.assertEqual(stat.S_IMODE(note.stat().st_mode), 0o600)
 
     def test_same_owner_does_nothing(self):
         self.owners[self.vault] = (0, 0)
@@ -130,6 +127,61 @@ class ObsidianOwnerTests(unittest.TestCase):
         for call in self.log.call_args_list:
             self.assertIn("WARNING", call.args[1])
             self.assertIn("Operation not permitted", call.args[1])
+
+
+class ObsidianPermissionTests(unittest.TestCase):
+    def setUp(self):
+        if os.geteuid() == 0:
+            self.skipTest("Run this permission test as a non-root user")
+        self.stack = ExitStack()
+        self.addCleanup(self.stack.close)
+        self.root = Path(self.stack.enter_context(tempfile.TemporaryDirectory())).resolve()
+
+    def mode(self, path):
+        return stat.S_IMODE(path.stat().st_mode)
+
+    def settings(self, path):
+        return {"save_mode": "server", "server_vault_path": str(path)}
+
+    def test_new_note_and_directory_permissions_ignore_umask(self):
+        previous = os.umask(0o022)
+        self.addCleanup(os.umask, previous)
+        for mask in (0o000, 0o022, 0o077, 0o777):
+            with self.subTest(umask=oct(mask)):
+                os.umask(mask)
+                new = self.root / f"vault-{mask:o}"
+                result = obsidian_server.save_draft(self.settings(new), "2026-12-29 T2320 New", "# New\n")
+                note = Path(result["saved_files"][0]["path"])
+                self.assertEqual(self.mode(new), 0o700)
+                self.assertEqual(self.mode(note), 0o600)
+                self.assertEqual(note.read_text(), "# New\n")
+                self.assertEqual(new.stat().st_uid, os.geteuid())
+                self.assertEqual(note.stat().st_uid, os.geteuid())
+
+    def test_existing_entries_and_reused_notes_keep_permissions(self):
+        vault = self.root / "vault"
+        vault.mkdir()
+        vault.chmod(0o755)
+        existing = vault / "2026-12-29 T2320 Existing.md"
+        existing.write_text("# Existing\n")
+        existing.chmod(0o644)
+        other = vault / "other.md"
+        other.write_text("# Other\n")
+        other.chmod(0o640)
+
+        reused = obsidian_server.save_draft(self.settings(vault), "2026-12-29 T2320 Existing", "# Existing\n")
+        self.assertTrue(reused["saved_files"][0]["reused"])
+        self.assertEqual(Path(reused["saved_files"][0]["path"]), existing)
+
+        different = obsidian_server.save_draft(self.settings(vault), "2026-12-29 T2320 Existing", "# Different\n")
+        self.assertFalse(different["saved_files"][0]["reused"])
+        self.assertEqual(self.mode(Path(different["saved_files"][0]["path"])), 0o600)
+        obsidian_server.prepare_directory(str(vault))
+
+        self.assertEqual(self.mode(vault), 0o755)
+        self.assertEqual(self.mode(existing), 0o644)
+        self.assertEqual(self.mode(other), 0o640)
+        self.assertEqual(existing.read_text(), "# Existing\n")
 
 
 if __name__ == "__main__":

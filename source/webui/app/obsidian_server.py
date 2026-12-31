@@ -184,12 +184,13 @@ def prepare_directory(value: str) -> Path:
             if not path.parent.is_dir():
                 raise ValueError(f"Server directory does not exist: {path}")
             try:
-                path.mkdir()
+                path.mkdir(mode=0o700)
             except FileExistsError:
                 # Preserve exist_ok behavior without changing an existing directory.
                 if not path.is_dir():
                     raise
             else:
+                os.chmod(path, 0o700)
                 # The configured vault itself is new, so inherit its parent's owner.
                 _match_vault_owner(path, path.parent)
         if not os.access(path, os.W_OK | os.X_OK, effective_ids=True):
@@ -208,7 +209,7 @@ def write_note(directory: Path, title: str, markdown: str) -> tuple[Path, bool]:
             name = f"{base}.md" if index == 1 else f"{base} {index}.md"
             path = directory / name
             try:
-                fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0), 0o644)
+                fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0), 0o600)
             except FileExistsError:
                 try:
                     if not path.is_symlink() and path.is_file() and path.read_bytes() == data:
@@ -218,6 +219,7 @@ def write_note(directory: Path, title: str, markdown: str) -> tuple[Path, bool]:
                 continue
             try:
                 with os.fdopen(fd, "wb") as handle:
+                    os.fchmod(handle.fileno(), 0o600)
                     handle.write(data)
             except OSError:
                 try:
