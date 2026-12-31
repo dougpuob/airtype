@@ -154,6 +154,22 @@ def safe_name(text: str) -> str:
     return cleaned or "Untitled"
 
 
+def _match_vault_owner(path: Path, owner_source: Path) -> None:
+    """Give a newly created entry the vault owner's uid/gid when running as root."""
+    try:
+        if not hasattr(os, "geteuid") or os.geteuid() != 0:
+            return
+        owner = owner_source.stat()
+        current = os.lstat(path)
+        if (current.st_uid, current.st_gid) != (owner.st_uid, owner.st_gid):
+            os.chown(path, owner.st_uid, owner.st_gid, follow_symlinks=False)
+    except OSError as error:
+        try:
+            append_service_log("webui", f"WARNING: could not match Obsidian owner for {path}: {error}")
+        except Exception:
+            pass
+
+
 def prepare_directory(value: str) -> Path:
     path = resolve_path(value)
     mount_error = _mount_error(path)
@@ -167,7 +183,15 @@ def prepare_directory(value: str) -> Path:
             # Create a new subfolder only inside an existing parent directory.
             if not path.parent.is_dir():
                 raise ValueError(f"Server directory does not exist: {path}")
-            path.mkdir(exist_ok=True)
+            try:
+                path.mkdir()
+            except FileExistsError:
+                # Preserve exist_ok behavior without changing an existing directory.
+                if not path.is_dir():
+                    raise
+            else:
+                # The configured vault itself is new, so inherit its parent's owner.
+                _match_vault_owner(path, path.parent)
         if not os.access(path, os.W_OK | os.X_OK, effective_ids=True):
             raise ValueError(f"Server directory is not writable: {path}")
     except OSError as error:
@@ -201,6 +225,7 @@ def write_note(directory: Path, title: str, markdown: str) -> tuple[Path, bool]:
                 except OSError:
                     pass
                 raise
+            _match_vault_owner(path, directory)
             return path, False
     raise ValueError(f"Too many notes named {base}")
 
